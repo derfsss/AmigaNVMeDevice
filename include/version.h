@@ -12,9 +12,9 @@
 
 #define DEVNAME            "nvme.device"
 #define DEVVER             1
-#define DEVREV             69
-#define DEVVERSIONSTRING   "nvme.device 1.69 (2026-06-20)"
-#define VERSION_LOG_STRING "1.69"
+#define DEVREV             70
+#define DEVVERSIONSTRING   "nvme.device 1.70 (2026-09-03)"
+#define VERSION_LOG_STRING "1.70"
 
 #ifndef BUILD_DATE
 #define BUILD_DATE "unknown"

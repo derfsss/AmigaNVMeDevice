@@ -1,5 +1,5 @@
 /*
- * nvme_io.c — I/O SQ submission, Flush, and CQ harvesting.
+ * nvme_io.c — I/O SQ submission, Flush, CQ harvesting, bounded waits.
  *
  * The I/O hot path for every namespace.  A unit has NVME_MAX_INFLIGHT
  * pipelined command slots, each with its own pre-allocated bounce
@@ -13,31 +13,29 @@
  * NVMeIO_Submit is a convenience wrapper that does both back-to-back.
  *
  * NVMeIO_Harvest drains the CQ: match CID to slot, translate status,
- * reply the held IORequest, advance the CQ-head doorbell.
+ * reply the held IORequest, and write the CQ-head doorbell once.
  *
- * Transfer strategy — see should_use_bounce() below:
+ * Coherency (see include/nvme_dma.h): every SQE and PRP-list entry is
+ * flushed after it is written; every CQE is flushed before it is read;
+ * a bounce buffer is flushed after the copy-in on a write and before
+ * the copy-out on a read.  On a cache-inhibited ring those calls are
+ * no-ops; on a non-snooping machine they are what makes the driver
+ * work at all.
  *
- *   - Bounce path — small transfers (≤ a few pages) or unaligned user
- *     buffers.  CPU memcpy into the slot's pre-pinned bounce, no per-
- *     I/O StartDMA.  Fast for cases where the memcpy cost is below
- *     StartDMA's fixed overhead.
- *
- *   - Direct path — aligned multi-page transfers and everything above
- *     NVME_BOUNCE_SIZE.  StartDMA + GetDMAList on the user buffer,
- *     reusing the slot's pre-allocated DMAEntry pool (no per-I/O
- *     AllocSysObject).  Skips the memcpy entirely.
- *
- * PRP construction follows NVMe 1.4 §4.3 rules — see nvme_io.h for the
- * one / two / >two-page branching table.
+ * Transfer strategy — see should_use_bounce() below.  PRP construction
+ * follows NVMe 1.4 §4.3 rules — see nvme_io.h for the one / two / >two-
+ * page branching table.
  */
 
 #include "nvme_io.h"
+#include "nvme_admin.h"
 #include "nvme_device.h"
 #include "nvme_status.h"
 #include <exec/exec.h>
 #include <exec/execbase.h>
 #include <exec/memory.h>
 #include <devices/newstyle.h>
+#include <devices/timer.h>
 #include <string.h>
 
 /* NVMe DMA buffer accesses (SQE writes, CQE reads) must use LE byte-swap on PPC */
@@ -49,74 +47,79 @@ static inline void dma_w32(void *addr, ULONG val)
 static inline ULONG dma_r32(const void *addr)
 {
     ULONG val;
-    __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(val) : "r"(addr));
+    __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(val) : "r"(addr) : "memory");
     return val;
 }
 
-static void write_io_sqe(struct nvme_sqe *dst, const struct nvme_sqe *src)
+/* Write a SQE into the unit's SQ at the current shadow tail and push it
+ * out of the cache (nvme_dma.h rule 1). */
+static void place_sqe(struct NVMeUnit *unit, const struct nvme_sqe *src)
 {
-    const ULONG *s = (const ULONG *)src;
-    ULONG       *d = (ULONG *)dst;
+    const ULONG *s   = (const ULONG *)src;
+    ULONG        off = (ULONG)unit->io_sq_tail * NVME_SQE_SIZE;
+    ULONG       *d   = (ULONG *)((UBYTE *)unit->io_sq.virt + off);
     for (int i = 0; i < 16; i++)
         dma_w32(&d[i], s[i]);
+    NVMe_DmaFlush(&unit->io_sq, off, NVME_SQE_SIZE);
 }
 
-/* Find a free inflight slot for unit. Returns index or -1 if full. */
+/* Find a free, non-zombie inflight slot for unit. Returns index or -1. */
 static LONG find_free_slot(struct NVMeUnit *unit)
 {
     for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-        if (unit->inflight[i].ioreq == NULL)
+        if (unit->inflight[i].ioreq == NULL && !unit->inflight[i].zombie)
             return i;
     }
     return -1;
+}
+
+static inline void stamp_submit(struct NVMeInflight *inf)
+{
+    uint64 tbr = nvme_read_tbr();
+    inf->submit_ticks_hi = (uint32)(tbr >> 32);
+    inf->submit_ticks_lo = (uint32)(tbr & 0xFFFFFFFFu);
+}
+
+static inline uint64 submit_ticks(const struct NVMeInflight *inf)
+{
+    return ((uint64)inf->submit_ticks_hi << 32) | (uint64)inf->submit_ticks_lo;
 }
 
 /*
  * Pick the DMA path for this transfer.
  *
  * The bounce path amortises a persistent DMA pin: at submit time we
- * only pay a memcpy between the user buffer and a pre-pinned bounce
- * (O(byte_length) CPU cost, typically ~200 MB/s on PPC G3/G4).
+ * only pay a CopyMem between the user buffer and a pre-pinned bounce
+ * plus a cache flush of the same length.
  *
- * The direct path skips the memcpy but pays StartDMA/GetDMAList/EndDMA
+ * The direct path skips the copy but pays StartDMA/GetDMAList/EndDMA
  * per I/O.  On AmigaOS 4 those calls include cache-maintenance work
- * proportional to the buffer size, but include a non-trivial fixed
- * setup cost that tends to dominate for tiny transfers.
+ * proportional to the buffer size, plus a fixed setup cost that tends
+ * to dominate for tiny transfers.
  *
  * Heuristic:
  *   - byte_length > NVME_BOUNCE_SIZE      → direct (must — the bounce
  *                                           is too small to hold it).
  *   - byte_length < NVME_DIRECT_MIN_SIZE  → bounce (the fixed setup
- *                                           cost of StartDMA dominates
- *                                           — memcpy is cheaper here).
+ *                                           cost of StartDMA dominates).
  *   - unaligned buffer                    → bounce (simpler PRP list
  *                                           from a single contiguous
- *                                           allocation; also sidesteps
- *                                           the StartDMA/GetDMAList
- *                                           scatter-gather walk for
- *                                           awkward alignments).
- *   - aligned medium transfer             → direct (the memcpy would
- *                                           cost more than StartDMA).
+ *                                           allocation).
+ *   - aligned medium transfer             → direct.
  *
- * "Aligned" here means page-aligned — so the first physical page of
- * the direct-path transfer starts at offset 0 within its page, which
- * maximally simplifies PRP1 / PRP2 accounting.
+ * The crossover was measured on QEMU, where cache operations are free;
+ * it should be re-measured on hardware (review M9).
  */
 static BOOL should_use_bounce(ULONG byte_length, APTR data_virt,
                               ULONG page_size)
 {
-    /* Must-direct: doesn't fit in a single bounce slot. */
     if (byte_length > NVME_BOUNCE_SIZE)
         return FALSE;
 
-    /* Must-bounce: below the crossover, the memcpy is cheaper than
-     * the fixed per-I/O cost of the direct path. */
     ULONG min_direct = NVME_DIRECT_MIN_PAGES * page_size;
     if (byte_length < min_direct)
         return TRUE;
 
-    /* Medium range — bounce only if the buffer isn't page-aligned.
-     * Aligned transfers can go direct and skip the memcpy. */
     ULONG page_offset = ((ULONG)data_virt) & (page_size - 1);
     return (page_offset != 0);
 }
@@ -124,7 +127,8 @@ static BOOL should_use_bounce(ULONG byte_length, APTR data_virt,
 /*
  * NVMeIO_RingSQ — publish the current shadow tail to the device.
  * Idempotent; the doorbell register tolerates redundant writes of the
- * same value.
+ * same value.  nvme_w32 issues `sync` before the store, so every SQE
+ * and PRP-list store (and its flush) is globally performed first.
  */
 void NVMeIO_RingSQ(struct NVMeUnit *unit)
 {
@@ -134,10 +138,25 @@ void NVMeIO_RingSQ(struct NVMeUnit *unit)
                 unit->io_sq_tail);
 }
 
+/* Release a slot's direct-DMA pin (and any per-I/O DMAEntry array). */
+static void release_direct_dma(struct ExecIFace *IExec, struct NVMeInflight *inf)
+{
+    if (inf->use_bounce || !inf->dma_list)
+        return;
+    BOOL  is_pool    = (inf->dma_flags & 0x80000000u) != 0;
+    ULONG end_flags  = inf->dma_flags & ~0x80000000u;
+    IExec->EndDMA(inf->dma_buf, inf->dma_size, end_flags);
+    NVME_LEAK_DEC(nvme_leak_dma);
+    if (!is_pool) {
+        IExec->FreeSysObject(ASOT_DMAENTRY, inf->dma_list);
+        NVME_LEAK_DEC(nvme_leak_dmaentry);
+    }
+    inf->dma_list = NULL;
+}
 
 /*
  * NVMeIO_SubmitNoRing — reserve a slot and build the SQE without
- * ringing the SQ doorbell.  Callers batch-rings via NVMeIO_RingSQ.
+ * ringing the SQ doorbell.  Callers batch-ring via NVMeIO_RingSQ.
  */
 LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
                          struct IOStdReq *ioreq, BOOL is_write)
@@ -147,7 +166,7 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
     LONG slot = find_free_slot(unit);
     if (slot < 0)
-        return -1; /* no free slot — caller falls back to synchronous */
+        return -1; /* no free slot — caller waits and retries */
 
     /* Compute LBA and block count from IOStdReq */
     uint64 byte_offset;
@@ -206,9 +225,11 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
     APTR   data_virt = ioreq->io_Data;
     ULONG  prp1_phys, prp2_phys;
+    ULONG  page_size = ctrl->page_size;
 
-    /* Pick the DMA path.  Alignment-aware — see should_use_bounce(). */
-    if (should_use_bounce(byte_length, data_virt, ctrl->page_size)) {
+    if (should_use_bounce(byte_length, data_virt, page_size)) {
+        struct NVMeDmaBuf *bb = &unit->bounce[slot];
+
         unit->stats.bounce_hits++;
         inf->use_bounce = TRUE;
         /* Snapshot the user-buffer destination so Harvest's copy-back
@@ -216,58 +237,32 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
          * MDTS chunking path in unit_task.c does exactly this). */
         inf->bounce_user_buf = data_virt;
         inf->bounce_user_len = byte_length;
-        /* NB: we deliberately do NOT use C's memcpy() here or in
-         * Harvest.  compat.c's fallback memcpy is a byte-by-byte loop
-         * (we build with -nostartfiles so newlib isn't linked).  That
-         * loop tops out at ~200 MB/s on PPC G3 / QEMU; for a 64 KiB
-         * bounce transfer it dominates end-to-end latency.  Exec's
-         * CopyMem is the canonical optimised block-copy — word- or
-         * doubleword-wide inside, with byte-wise fall-off for
-         * misaligned tails.  Argument order is Amiga-style: src, dst,
-         * length.  IOS 4 also exposes CopyMemQuick (requires mutual
-         * 4-byte alignment of source, destination, and length); we
-         * stick with the general-purpose CopyMem because the user
-         * buffer alignment is caller-supplied and not guaranteed. */
-        /* The bounce buffer is permanently DMA-pinned (cache-inhibited)
-         * from UnitTask_Start — no CacheClearE is needed in either
-         * direction.  Writes go RAM-coherent immediately; reads return
-         * the data the device DMAs in without any cache to invalidate. */
-        if (is_write)
-            IExec->CopyMem(data_virt, unit->bounce_bufs[slot], byte_length);
 
-        prp1_phys = unit->bounce_phys[slot];
+        /* Exec's CopyMem is the optimised block copy; compat.c's
+         * fallback memcpy is a byte loop.  The bounce is ordinary
+         * cacheable RAM: after copying in, flush so the controller reads
+         * what we wrote (nvme_dma.h rule 1). */
+        if (is_write) {
+            IExec->CopyMem(data_virt, bb->virt, byte_length);
+            NVMe_DmaFlush(bb, 0, byte_length);
+        }
+
+        prp1_phys = bb->phys;
 
         /* Build PRP2 (or a PRP list) when the transfer spans more than
          * one page.  The bounce buffer is a single contiguous physical
-         * allocation so the k-th page is simply bounce_phys + k*page_size
-         * — no GetDMAList walk required.
-         *
-         * This path was a buffer overflow in every version from the
-         * 4 KiB-to-64 KiB bounce bump until this fix: we used to leave
-         * prp2_phys = 0 unconditionally, which worked when the bounce
-         * was a single page, but hard-freezes the NVMe controller on
-         * multi-page transfers because PRP2 is required by spec. */
-        ULONG page_size = ctrl->page_size;
-
+         * allocation (AVT_Contiguous, verified at alloc) so the k-th
+         * page is simply phys + k*page_size. */
         if (byte_length <= page_size) {
-            /* Fits in PRP1 alone. */
             prp2_phys = 0;
         } else if (byte_length <= 2 * page_size) {
-            /* Two-page transfer: PRP2 points at page 2 directly. */
             prp2_phys = prp1_phys + page_size;
         } else {
-            /* Three-or-more pages: PRP2 points at the pre-allocated
-             * PRP list page, which we fill with the phys addresses of
-             * pages 2..N. */
             ULONG num_pages   = (byte_length + page_size - 1) / page_size;
             ULONG extra_pages = num_pages - 1;   /* pages after PRP1 */
             ULONG max_prp     = page_size / 8;
 
             if (extra_pages > max_prp) {
-                /* Shouldn't happen — NVME_BOUNCE_SIZE (64 KiB) / 4 KiB =
-                 * 15 extra pages, and max_prp = 512, so we never come
-                 * close.  Guard anyway so a future bump doesn't silently
-                 * corrupt memory. */
                 DPRINTF(IExec, "[nvme.device:io] bounce PRP list overflow:"
                         " %lu bytes → %lu extra pages > %lu\n",
                         byte_length, extra_pages, max_prp);
@@ -276,13 +271,15 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
                 return -4;
             }
 
-            ULONG *prp_list = (ULONG *)unit->prp_list_pages[slot];
+            struct NVMeDmaBuf *pl = &unit->prp_list[slot];
+            ULONG *prp_list = (ULONG *)pl->virt;
             for (ULONG p = 0; p < extra_pages; p++) {
                 ULONG page_phys = prp1_phys + (p + 1) * page_size;
                 dma_w32(&prp_list[p * 2],     page_phys);
                 dma_w32(&prp_list[p * 2 + 1], 0);
             }
-            prp2_phys = unit->prp_list_phys[slot];
+            NVMe_DmaFlush(pl, 0, extra_pages * 8);
+            prp2_phys = pl->phys;
             unit->stats.prp_list_hits++;
         }
     } else {
@@ -290,28 +287,23 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
         /* Direct DMA — StartDMA on the user buffer itself.
          *   DMA_ReadFromRAM = device reads from RAM (write command)
          *   0               = device writes to RAM (read command)
+         * StartDMA flushes (or invalidates) the user buffer, EndDMA in
+         * Harvest does the matching operation — this is the documented
+         * per-transfer contract and needs no help from us.
          *
          * We reuse the slot's pre-allocated DMAEntry pool whenever the
          * reported entry count fits; a per-I/O AllocSysObjectTags call
          * is used as a safety fallback for the rare case where the user
          * buffer is so fragmented that it exceeds dma_entry_pool_capacity.
          * `dma_list_is_pool` is encoded in the top bit of dma_flags so
-         * Harvest knows whether to FreeSysObject.  DMA_ReadFromRAM is
-         * bit 3 so the upper bits are free to claim.
+         * Harvest knows whether to FreeSysObject.
          *
-         * Note: we deliberately do NOT cache StartDMA pins across I/Os
-         * (the "speculative pin cache" experiment in the v1.63 prototype
-         * is unsafe — StartDMA/EndDMA on AmigaOS 4 is cache-maintenance,
-         * not page-pinning, and the OS gives us no way to detect when
-         * the caller frees their buffer between submissions.  Holding a
-         * cached pin across a buffer-free crashes inside CacheClearE's
-         * `dcbi` loop on eviction).  Per-I/O StartDMA/EndDMA is the
-         * correct contract for this OS. */
+         * We never cache StartDMA pins across I/Os: the OS gives no
+         * signal when the caller frees its buffer, and EndDMA on freed
+         * pages runs `dcbi` over unmapped memory (history.md Session 10). */
         ULONG flags = is_write ? DMA_ReadFromRAM : 0;
         ULONG entries = IExec->StartDMA(data_virt, byte_length, flags);
         if (entries == 0) {
-            /* StartDMA refused — can't DMA this buffer.  Leave the slot
-             * free and surface a clean error. */
             inf->ioreq = NULL;
             ioreq->io_Error = IOERR_ABORTED;
             return -3;
@@ -323,11 +315,9 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
         if (entries <= unit->dma_entry_pool_capacity &&
             unit->dma_entry_pool[slot] != NULL) {
-            /* Fast path — reuse the pre-allocated pool. */
             dma_list         = unit->dma_entry_pool[slot];
             dma_list_is_pool = TRUE;
         } else {
-            /* Overflow or pool unavailable — fall back to per-I/O alloc. */
             dma_list = IExec->AllocSysObjectTags(ASOT_DMAENTRY,
                 ASODMAE_NumEntries, entries, TAG_DONE);
             if (!dma_list) {
@@ -350,51 +340,25 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
         prp1_phys = inf->dma_phys;
 
-        /* -------------------------------------------------------------
-         * Build PRP2 / PRP list (NVMe 1.4 §4.3).
+        /* Build PRP2 / PRP list (NVMe 1.4 §4.3) by walking the scatter-
+         * gather list: for every host-page boundary past PRP1's
+         * coverage, emit a PRP-list entry pointing at that page.  Each
+         * DMA entry is physically contiguous for BlockLength bytes.
          *
-         * PRP rules in one sentence:
-         *   - PRP1 covers bytes from its offset within its page up to
-         *     the end of that page (or the whole transfer, if shorter).
-         *   - Every subsequent PRP entry points to one full, page-
-         *     aligned physical page.
-         *
-         * Strategy: walk the scatter-gather list returned by
-         * GetDMAList.  For every byte at a host-page boundary that
-         * falls past PRP1's coverage, emit a PRP-list entry pointing
-         * at the physical address of that page.  Each DMA entry is
-         * physically contiguous for its BlockLength bytes, so the
-         * k-th page inside an entry has physical address ebase +
-         * k*page_size when the byte offset within the entry is a page
-         * boundary.
-         *
-         * We write directly into the pre-allocated PRP list page
-         * (64-bit little-endian entries, 8 bytes each, so the page
-         * holds page_size/8 entries — 512 on a 4 KiB system).
-         *
-         * Outcomes:
          *   pg == 0 → transfer fits in PRP1 alone → PRP2 = 0.
-         *   pg == 1 → PRP2 = that page's physical address directly
-         *             (saves a memory access to the PRP list page).
-         *   pg >  1 → PRP2 = phys of our PRP list page; the entries
-         *             we wrote describe pages 2..N.
-         *
-         * If the page count exceeds what a single PRP list page can
-         * hold we fail the I/O cleanly — a second-level PRP list is
-         * allowed by the spec but not implemented here because the
-         * MDTS splitting in unit_task.c ensures per-command transfers
-         * never approach that size on sane hardware. */
-        ULONG page_size     = ctrl->page_size;
-        ULONG page_mask     = page_size - 1;
-        ULONG prp1_offset   = prp1_phys & page_mask;
+         *   pg == 1 → PRP2 = that page's physical address directly.
+         *   pg >  1 → PRP2 = phys of our PRP list page. */
+        ULONG page_mask        = page_size - 1;
+        ULONG prp1_offset      = prp1_phys & page_mask;
         ULONG first_page_bytes = (prp1_offset == 0) ? page_size
                                                     : (page_size - prp1_offset);
-        ULONG max_prp_entries = page_size / 8;  /* 64-bit entries */
+        ULONG max_prp_entries  = page_size / 8;  /* 64-bit entries */
 
         if (byte_length <= first_page_bytes) {
             prp2_phys = 0;
         } else {
-            ULONG *prp_list = (ULONG *)unit->prp_list_pages[slot];
+            struct NVMeDmaBuf *pl = &unit->prp_list[slot];
+            ULONG *prp_list = (ULONG *)pl->virt;
             ULONG  pg       = 0;
             ULONG  first_extra_phys = 0;
             ULONG  global_off       = 0;   /* bytes consumed so far */
@@ -406,7 +370,6 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
                 ULONG entry_end = global_off + elen;
 
                 if (entry_end <= first_page_bytes) {
-                    /* Entire entry lies within PRP1's page. */
                     global_off = entry_end;
                     continue;
                 }
@@ -437,15 +400,7 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
                 DPRINTF(IExec, "[nvme.device:io] PRP list overflow:"
                         " %lu-byte transfer needs more than %lu PRP entries\n",
                         byte_length, max_prp_entries);
-                IExec->EndDMA(data_virt, byte_length, flags);
-                NVME_LEAK_DEC(nvme_leak_dma);
-                /* Only free the DMAEntry array if this I/O owned it —
-                 * the slot's pre-allocated pool must survive. */
-                if (!dma_list_is_pool) {
-                    IExec->FreeSysObject(ASOT_DMAENTRY, inf->dma_list);
-                    NVME_LEAK_DEC(nvme_leak_dmaentry);
-                }
-                inf->dma_list = NULL;
+                release_direct_dma(IExec, inf);
                 inf->ioreq    = NULL;
                 ioreq->io_Error = IOERR_BADLENGTH;
                 return -4;
@@ -454,7 +409,8 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
             if (pg == 1) {
                 prp2_phys = first_extra_phys;
             } else {
-                prp2_phys = unit->prp_list_phys[slot];
+                NVMe_DmaFlush(pl, 0, pg * 8);
+                prp2_phys = pl->phys;
                 unit->stats.prp_list_hits++;
             }
         }
@@ -477,21 +433,13 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
     sqe.cdw11   = (ULONG)(start_lba >> 32);
     sqe.cdw12   = (nlb - 1) & 0xFFFF;
 
-    struct nvme_sqe *sq = (struct nvme_sqe *)unit->io_sq;
-    write_io_sqe(&sq[unit->io_sq_tail], &sqe);
+    place_sqe(unit, &sqe);
 
     DPRINTF(IExec, "[nvme.device:io] Submit: %s slot=%ld lba=%lu nlb=%lu\n",
                        is_write ? "WRITE" : "READ", slot,
                        (ULONG)(start_lba & 0xFFFFFFFF), nlb);
 
-    /* Latency clock sample + per-opcode / bytes / peak-inflight stats.
-     * All touches are per-unit so no locking is needed — only the
-     * unit's own task updates these. */
-    {
-        uint64 tbr = nvme_read_tbr();
-        inf->submit_ticks_hi = (uint32)(tbr >> 32);
-        inf->submit_ticks_lo = (uint32)(tbr & 0xFFFFFFFFu);
-    }
+    stamp_submit(inf);
 
     if (is_write) {
         unit->stats.writes++;
@@ -504,23 +452,13 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
     if (unit->stats.inflight_current > unit->stats.inflight_peak)
         unit->stats.inflight_peak = unit->stats.inflight_current;
 
-    /* Advance the shadow SQ tail.  The caller is responsible for
-     * publishing it to the device via NVMeIO_RingSQ — we deliberately
-     * do not ring here so that bursts of submissions can share a
-     * single doorbell write. */
+    /* Advance the shadow SQ tail.  The caller publishes it via
+     * NVMeIO_RingSQ so that bursts share a single doorbell write. */
     unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
 
     return 0; /* submitted; Harvest will ReplyMsg when done */
 }
 
-/*
- * NVMeIO_Submit — convenience wrapper: submit + ring.
- *
- * Kept for callers that do not benefit from batching (single-shot
- * dispatch, chunked path that polls per chunk).  The event loop uses
- * NVMeIO_SubmitNoRing + a trailing NVMeIO_RingSQ so that a burst of
- * queued messages pays only one doorbell write.
- */
 LONG NVMeIO_Submit(struct NVMeBase *devBase, struct NVMeUnit *unit,
                    struct IOStdReq *ioreq, BOOL is_write)
 {
@@ -557,74 +495,159 @@ LONG NVMeIO_Flush(struct NVMeBase *devBase, struct NVMeUnit *unit,
     sqe_flush.cdw0 = NVME_CMD_FLUSH | ((ULONG)cid << 16);
     sqe_flush.nsid = unit->nsid;
 
-    struct nvme_sqe *sq = (struct nvme_sqe *)unit->io_sq;
-    write_io_sqe(&sq[unit->io_sq_tail], &sqe_flush);
+    place_sqe(unit, &sqe_flush);
 
     DPRINTF(IExec, "[nvme.device:io] Flush: slot=%ld cid=%u tail=%u\n",
             slot, cid, unit->io_sq_tail);
 
-    {
-        uint64 tbr = nvme_read_tbr();
-        inf->submit_ticks_hi = (uint32)(tbr >> 32);
-        inf->submit_ticks_lo = (uint32)(tbr & 0xFFFFFFFFu);
-    }
+    stamp_submit(inf);
     unit->stats.flushes++;
     unit->stats.inflight_current++;
     if (unit->stats.inflight_current > unit->stats.inflight_peak)
         unit->stats.inflight_peak = unit->stats.inflight_current;
 
     unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
-    /* Flush is a control command — caller expects it to hit the wire
-     * immediately, so ring the doorbell directly here rather than
-     * asking the caller to chase a ring-after. */
+    /* Flush is a control command — the caller expects it on the wire
+     * immediately. */
     NVMeIO_RingSQ(unit);
     return 0;
 }
 
-/*
- * NVMeIO_SubmitAndWait — submit a caller-built SQE and block the unit
- * task until the controller replies.  Unlike NVMeIO_Submit this does
- * NOT hand the reply back to the normal async harvest path; the inflight
- * slot is flagged `suppress_reply` so Harvest only does its bookkeeping,
- * leaving the IOStdReq available to the caller for post-completion work
- * (typically: translate the NVMe status into SCSI scsi_Status / sense).
- *
- * The caller fills opcode / nsid / prp1 / prp2 / cdw10..15 on the SQE;
- * this function assigns the command ID.  For no-data commands
- * (Flush, DSM) the caller sets PRPs as required for that command; we
- * don't touch data buffers here.
- *
- * Polling strategy mirrors the chunked-path poll in unit_task.c:
- * repeatedly Harvest the CQ and yield the CPU to QEMU between passes
- * via Forbid/Permit.  A 5-second budget protects against a dead
- * controller.  Interrupt re-unmask is handled on each iteration for
- * parity with the event-loop yield-poll.
- */
+/* ------------------------------------------------------------------ */
+/* Bounded waits                                                       */
+/* ------------------------------------------------------------------ */
+
+BOOL NVMeIO_AnySlotFree(struct NVMeUnit *unit, APTR unused)
+{
+    (void)unused;
+    return find_free_slot(unit) >= 0;
+}
+
+BOOL NVMeIO_SlotDone(struct NVMeUnit *unit, APTR slot_as_ptr)
+{
+    LONG slot = (LONG)slot_as_ptr;
+    return unit->inflight[slot].ioreq == NULL;
+}
+
+ULONG NVMeIO_Sleep(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                   ULONG extra_mask, ULONG tick_us)
+{
+    struct ExecIFace *IExec = devBase->IExec;
+    ULONG mask = unit->io_signal_mask | extra_mask;
+
+    if (tick_us == 0)
+        return IExec->Wait(mask);
+
+    if (!unit->timer_ok) {
+        /* No timer.device: the legacy yield-poll.  Forbid/Permit is not
+         * a scheduler yield on OS4 but it does let QEMU's main loop and
+         * interrupts run; this path only exists so a unit still works
+         * if OpenDevice("timer.device") failed. */
+        IExec->Forbid();
+        IExec->Permit();
+        return IExec->SetSignal(0, mask) & mask;
+    }
+
+    if (!unit->timer_pending) {
+        struct TimeRequest *tr = unit->timer_req;
+        tr->Request.io_Command = TR_ADDREQUEST;
+        tr->Time.Seconds       = tick_us / 1000000u;
+        tr->Time.Microseconds  = tick_us % 1000000u;
+        IExec->SendIO((struct IORequest *)tr);
+        unit->timer_pending = TRUE;
+    }
+    mask |= unit->timer_mask;
+
+    ULONG sig = IExec->Wait(mask);
+    if (sig & unit->timer_mask) {
+        while (IExec->GetMsg(unit->timer_port) != NULL)
+            ;
+        unit->timer_pending = FALSE;
+    }
+    return sig;
+}
+
+BOOL NVMeIO_WaitUntil(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                      NVMeIO_Pred pred, APTR arg, ULONG timeout_secs)
+{
+    struct NVMeController *ctrl = unit->ctrl;
+    uint64 deadline = nvme_read_tbr() + nvme_secs_to_ticks(timeout_secs);
+
+    for (;;) {
+        NVMeIO_Harvest(devBase, unit);
+        if (pred(unit, arg))
+            return TRUE;
+        if (nvme_read_tbr() >= deadline)
+            return FALSE;
+
+        /* Unmask before sleeping so a completion can wake us; the ISR
+         * re-masks when it claims.  In polling mode the timer tick does
+         * the waking; in IRQ mode the tick is only a deadline guard. */
+        if (ctrl->irq_installed)
+            nvme_w32(ctrl->iobase + NVME_REG_INTMC, 1);
+        NVMeIO_Sleep(devBase, unit, 0,
+                     ctrl->irq_installed ? 100000u : NVME_POLL_TICK_US);
+    }
+}
+
+void NVMeIO_TimeoutSlot(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                        LONG slot)
+{
+    struct ExecIFace    *IExec = devBase->IExec;
+    struct NVMeInflight *inf   = &unit->inflight[slot];
+
+    DPRINTF(IExec, "[nvme.device:io] slot %ld cid %u timed out — parking\n",
+            slot, inf->cmd_id);
+
+    release_direct_dma(IExec, inf);
+    inf->suppress_reply = FALSE;
+    inf->ioreq          = NULL;
+    inf->zombie         = TRUE;
+    unit->zombies++;
+    if (unit->stats.inflight_current > 0)
+        unit->stats.inflight_current--;
+    unit->stats.err_timeout++;
+
+    /* Best effort; the slot stays parked until its CQE arrives either way. */
+    NVMe_AbortCmd(unit->ctrl, unit->queue_id, inf->cmd_id);
+}
+
+void NVMeIO_CheckTimeouts(struct NVMeBase *devBase, struct NVMeUnit *unit)
+{
+    struct ExecIFace *IExec  = devBase->IExec;
+    uint64            now    = nvme_read_tbr();
+    uint64            budget = nvme_secs_to_ticks(NVME_IO_TIMEOUT_SECS);
+
+    for (LONG i = 0; i < NVME_MAX_INFLIGHT; i++) {
+        struct NVMeInflight *inf = &unit->inflight[i];
+        if (!inf->ioreq || inf->suppress_reply)
+            continue;   /* free, zombie, or owned by a synchronous waiter */
+        if (now - submit_ticks(inf) < budget)
+            continue;
+        struct IOStdReq *req = inf->ioreq;
+        NVMeIO_TimeoutSlot(devBase, unit, i);
+        req->io_Error  = IOERR_ABORTED;
+        req->io_Actual = 0;
+        IExec->ReplyMsg((struct Message *)req);
+    }
+}
+
 UWORD NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
                            struct IOStdReq *ioreq, struct nvme_sqe *sqe)
 {
-    struct ExecIFace      *IExec = devBase->IExec;
+    struct ExecIFace *IExec = devBase->IExec;
 
     LONG slot = find_free_slot(unit);
     if (slot < 0) {
-        /* Pipeline full — apply back-pressure like the R/W path: ring
-         * the doorbell so any batched SQEs can complete, then
-         * poll-harvest until a slot frees.  We're on the unit task so
-         * nothing else will drain the CQ for us. */
+        /* Pipeline full — publish anything batched so it can complete,
+         * then wait for a slot. */
         NVMeIO_RingSQ(unit);
-        for (ULONG poll = 0; poll < 5000000UL && slot < 0; poll++) {
-            NVMeIO_Harvest(devBase, unit);
-            slot = find_free_slot(unit);
-            if (slot >= 0) break;
-            if (unit->ctrl->irq_installed)
-                nvme_w32(unit->ctrl->iobase + NVME_REG_INTMC, 1);
-            IExec->Forbid();
-            IExec->Permit();
-        }
-        if (slot < 0) {
+        if (!NVMeIO_WaitUntil(devBase, unit, NVMeIO_AnySlotFree, NULL,
+                              NVME_IO_TIMEOUT_SECS)) {
             DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: no free slot\n");
             return 0xFFFEu;
         }
+        slot = find_free_slot(unit);
     }
 
     UWORD cid = (UWORD)(slot + 1);
@@ -642,17 +665,12 @@ UWORD NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
      * opcode and fuse/PSDT bits in the low half. */
     sqe->cdw0 = (sqe->cdw0 & 0x0000FFFFu) | ((ULONG)cid << 16);
 
-    struct nvme_sqe *sq = (struct nvme_sqe *)unit->io_sq;
-    write_io_sqe(&sq[unit->io_sq_tail], sqe);
+    place_sqe(unit, sqe);
 
     DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: slot=%ld cid=%u opcode=0x%02lx tail=%u\n",
             slot, cid, (ULONG)(sqe->cdw0 & 0xFFu), unit->io_sq_tail);
 
-    {
-        uint64 tbr = nvme_read_tbr();
-        inf->submit_ticks_hi = (uint32)(tbr >> 32);
-        inf->submit_ticks_lo = (uint32)(tbr & 0xFFFFFFFFu);
-    }
+    stamp_submit(inf);
     unit->stats.inflight_current++;
     if (unit->stats.inflight_current > unit->stats.inflight_peak)
         unit->stats.inflight_peak = unit->stats.inflight_current;
@@ -660,38 +678,16 @@ UWORD NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
     unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
     NVMeIO_RingSQ(unit);
 
-    /* Poll-harvest until our slot's ioreq is released (Harvest clears
-     * ioreq unconditionally after processing; suppress_reply just stops
-     * the ReplyMsg).  The NVMe status that Harvest decoded is folded
-     * into ioreq->io_Error; on non-NVMe failure (timeout) we fabricate
-     * an IOERR_ABORTED. */
-    for (ULONG poll = 0; poll < 5000000UL; poll++) {
-        NVMeIO_Harvest(devBase, unit);
-        if (unit->inflight[slot].ioreq == NULL) {
-            /* Slot cleared — completion observed.  The IORequest's
-             * io_Error carries the translated status from the
-             * NVMe_StatusToIOErr mapper; we don't know the raw 16-bit
-             * NVMe status anymore (Harvest discarded it after mapping),
-             * so fold it back into a synthetic 0/non-zero token. */
-            return (ioreq->io_Error == 0) ? 0u : 0xFF00u;
-        }
-        if (unit->ctrl->irq_installed)
-            nvme_w32(unit->ctrl->iobase + NVME_REG_INTMC, 1);
-        /* Yield so QEMU's main loop can run the NVMe emulation BHs and
-         * post the CQE we're waiting for. */
-        IExec->Forbid();
-        IExec->Permit();
-    }
+    /* Wait until Harvest releases our slot (it clears ioreq
+     * unconditionally after processing; suppress_reply just stops the
+     * ReplyMsg).  The translated status is in ioreq->io_Error. */
+    if (NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot,
+                         NVME_IO_TIMEOUT_SECS))
+        return (ioreq->io_Error == 0) ? 0u : 0xFF00u;
 
-    /* Timeout — forcibly release the slot (otherwise it leaks forever)
-     * and report.  Mask suppression off before clearing so a very-late
-     * CQE doesn't touch a freed IORequest. */
     DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: timeout (cid=%u slot=%ld)\n",
             cid, slot);
-    unit->inflight[slot].suppress_reply = FALSE;
-    unit->inflight[slot].ioreq          = NULL;
-    if (unit->stats.inflight_current > 0)
-        unit->stats.inflight_current--;
+    NVMeIO_TimeoutSlot(devBase, unit, slot);
     return 0xFFFDu;
 }
 
@@ -706,11 +702,16 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
     struct ExecIFace      *IExec = devBase->IExec;
     ULONG                  base  = ctrl->iobase;
 
-    UBYTE *cq_base = (UBYTE *)unit->io_cq;
-    ULONG harvested = 0;
+    UBYTE *cq_base    = (UBYTE *)unit->io_cq.virt;
+    ULONG  harvested  = 0;
+    BOOL   head_moved = FALSE;
 
     while (1) {
-        UBYTE *entry = cq_base + unit->io_cq_head * NVME_CQE_SIZE;
+        ULONG  off   = (ULONG)unit->io_cq_head * NVME_CQE_SIZE;
+        UBYTE *entry = cq_base + off;
+        /* Drop any stale copy of this line before reading what the
+         * controller wrote (nvme_dma.h rule 2). */
+        NVMe_DmaFlush(&unit->io_cq, off, NVME_CQE_SIZE);
         /* CQE dword3 (bytes 12-15) in LE: [15:0]=cid, [31:16]=status */
         ULONG dw3 = dma_r32(entry + 12);
         UWORD status_le = (UWORD)(dw3 >> 16);
@@ -720,22 +721,38 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
 
         UWORD status = status_le;
 
-        /* Advance CQ head and ring doorbell */
+        /* Advance CQ head; publish (phase,head) atomically for the ISR.
+         * The doorbell itself is written once after the loop. */
         unit->io_cq_head = (unit->io_cq_head + 1) % unit->queue_depth;
         if (unit->io_cq_head == 0)
             unit->io_cq_phase ^= 1;
-        NVME_W32_DB(ctrl->pciDevice, base, NVME_CQ_HEAD_DB(unit->queue_id, ctrl->cap_dstrd),
-                    unit->io_cq_head);
+        unit->io_cq_isr_pos = ((ULONG)unit->io_cq_phase << 16) | unit->io_cq_head;
+        head_moved = TRUE;
 
         /* Find inflight slot by cid (cid = slot + 1) */
         LONG slot = (LONG)cid - 1;
-        if (slot < 0 || slot >= NVME_MAX_INFLIGHT || !unit->inflight[slot].ioreq) {
-            DPRINTF(IExec, "[nvme.device:io] Harvest: unmatched cid %u\n", cid);
+        if (slot < 0 || slot >= NVME_MAX_INFLIGHT) {
+            DPRINTF(IExec, "[nvme.device:io] Harvest: bogus cid %u\n", cid);
             continue;
         }
 
         struct NVMeInflight *inf = &unit->inflight[slot];
-        struct IOStdReq     *req = inf->ioreq;
+
+        if (inf->zombie) {
+            /* The completion of a command that timed out earlier.  Its
+             * IORequest is long gone; just give the slot back. */
+            DPRINTF(IExec, "[nvme.device:io] Harvest: zombie slot %ld released"
+                           " (status=0x%04x)\n", slot, status);
+            inf->zombie = FALSE;
+            if (unit->zombies > 0) unit->zombies--;
+            continue;
+        }
+        if (!inf->ioreq) {
+            DPRINTF(IExec, "[nvme.device:io] Harvest: unmatched cid %u\n", cid);
+            continue;
+        }
+
+        struct IOStdReq *req = inf->ioreq;
 
         harvested++;
         DPRINTF(IExec, "[nvme.device:io] Harvest: slot=%ld cid=%u status=0x%04x phase=%u head=%u\n",
@@ -754,7 +771,6 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
                     NVMe_StatusDescribe(status), status, slot, ioerr);
             req->io_Error  = ioerr;
             req->io_Actual = 0;
-            /* Classify into stats error buckets. */
             if (ioerr == IOERR_ABORTED)          unit->stats.err_abort++;
             else                                  unit->stats.err_status++;
         }
@@ -762,8 +778,7 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
         /* Latency accumulator: now-ticks minus submit-ticks. */
         {
             uint64 nowv = nvme_read_tbr();
-            uint64 subv = ((uint64)inf->submit_ticks_hi << 32) |
-                          (uint64)inf->submit_ticks_lo;
+            uint64 subv = submit_ticks(inf);
             if (nowv >= subv) {
                 uint64 elapsed = nowv - subv;
                 unit->stats.total_io_ticks += elapsed;
@@ -775,39 +790,25 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
             unit->stats.inflight_current--;
 
         /* Clean up DMA / bounce — only copy back on a clean read.  The
-         * bounce buffer is cache-inhibited so no CacheClearE is needed
-         * before the memcpy.  Copy-back uses the Submit-time snapshot
-         * so a caller that has since mutated its IORequest (the MDTS
-         * chunking path does this) still targets the correct bytes. */
+         * copy-back uses the Submit-time snapshot so a caller that has
+         * since mutated its IORequest (the MDTS chunking path does
+         * this) still targets the correct bytes. */
         if (inf->use_bounce) {
-            /* Read-side copy-back uses Exec's CopyMem (not the compat.c
-             * byte-by-byte memcpy) to keep bounce-path latency low;
-             * see the rationale next to the write-side copy in Submit. */
-            if (!inf->is_write && ioerr == 0 && inf->bounce_user_buf)
-                IExec->CopyMem(unit->bounce_bufs[slot],
-                               inf->bounce_user_buf,
+            if (!inf->is_write && ioerr == 0 && inf->bounce_user_buf) {
+                struct NVMeDmaBuf *bb = &unit->bounce[slot];
+                /* Drop stale lines before reading the controller's data. */
+                NVMe_DmaFlush(bb, 0, inf->bounce_user_len);
+                IExec->CopyMem(bb->virt, inf->bounce_user_buf,
                                inf->bounce_user_len);
-        } else if (inf->dma_list) {
-            /* Extract the original DMA direction flags and the pool-vs-
-             * alloc marker written by Submit (top bit of dma_flags).
-             * EndDMA must see the unmodified direction flags it started
-             * with; FreeSysObject must run only for per-I/O allocations. */
-            BOOL dma_list_is_pool = (inf->dma_flags & 0x80000000u) != 0;
-            ULONG end_flags = inf->dma_flags & ~0x80000000u;
-            IExec->EndDMA(inf->dma_buf, inf->dma_size, end_flags);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            if (!dma_list_is_pool) {
-                IExec->FreeSysObject(ASOT_DMAENTRY, inf->dma_list);
-                NVME_LEAK_DEC(nvme_leak_dmaentry);
             }
-            inf->dma_list = NULL;
+        } else {
+            release_direct_dma(IExec, inf);
         }
 
         /* If suppress_reply is set, a synchronous caller inside the
-         * unit task (NVMeIO_SubmitAndWait) is poll-waiting on this
-         * slot and will reply the IORequest once it has translated
-         * the NVMe status into SCSI response fields.  Otherwise
-         * reply here as usual. */
+         * unit task (NVMeIO_SubmitAndWait) is waiting on this slot and
+         * will reply the IORequest once it has translated the NVMe
+         * status into SCSI response fields.  Otherwise reply here. */
         BOOL was_suppressed = inf->suppress_reply;
         inf->suppress_reply = FALSE;
         inf->ioreq = NULL; /* free slot */
@@ -815,16 +816,14 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
             IExec->ReplyMsg((struct Message *)req);
     }
 
+    /* One CQ-head doorbell per drain (each is a sync-fenced MMIO write). */
+    if (head_moved)
+        NVME_W32_DB(ctrl->pciDevice, base,
+                    NVME_CQ_HEAD_DB(unit->queue_id, ctrl->cap_dstrd),
+                    unit->io_cq_head);
+
     if (harvested > 0) {
         DPRINTF(IExec, "[nvme.device:io] Harvest: reaped %lu CQEs (ISR: total=%lu claimed=%lu not_ours=%lu)\n",
                 harvested, nvme_isr_count, nvme_isr_claimed, nvme_isr_not_ours);
     }
-
-    /* NOTE: INTMC unmask is handled by the unit task event loop, NOT here.
-     * The ISR masks INTMS when it claims an interrupt. The task unmasks
-     * INTMC after harvesting whenever it received the ISR signal — even
-     * if Harvest found nothing (a prior poll-harvest may have consumed
-     * the CQEs). Moving unmask here caused a deadlock: ISR masks INTMS,
-     * Harvest finds nothing (reaped by earlier inline harvest), skips
-     * unmask → interrupts stay masked forever. */
 }

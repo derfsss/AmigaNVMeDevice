@@ -227,19 +227,29 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
 ```
 - Registered via `pciDev->MapInterrupt()` + `IExec->AddIntServer(irq, &handler)`
   (one per controller; `is_Data` points at `NVMeController`).
-- Inspects each unit's I/O CQ phase bit.  If any CQE is ready, signals the
-  corresponding unit's `io_wait_task` on its `io_signal_mask`.
+- Installed at the first Open of a unit on the controller (v1.70), not at
+  resident init, so the boot phase never enables a shared interrupt chain
+  before every other driver on it exists.
+- Inspects each unit's I/O CQ (and the admin CQ) at the atomically
+  published `(phase, head)` position, flushing the CQE line first.  If any
+  CQE is ready, masks `INTMS` and signals the corresponding unit's
+  `io_wait_task` on its `io_signal_mask`.
 - Returns `0` (pass-through) for IRQs that don't belong to us (shared INTx).
 - Removed via `IExec->RemIntServer(irq_vector, &handler)` on Expunge.
 
-### Admin IRQ permanently masked (v1.61)
+### Interrupt-driven completion (v1.70; replaces "admin IRQ permanently masked")
 
-The admin completion vector (`INTMS` bit 0) stays **masked** for the life
-of the driver.  Admin commands are polled in `NVMe_AdminCmd`, and all I/O
-CQs are created with `IEN=0` (`NVMe_CreateIOCQ` passes
-`cdw11 = NVME_CQ_FLAGS_PC` without the IEN bit), so no NVMe vector should
-ever fire.  `NVMe_AdminCmd` re-writes `INTMS=1` on entry as a defensive
-belt-and-braces.
+I/O CQs are created with `IEN=1` on vector 0 (`NVMe_CreateIOCQ` passes
+`cdw11 = NVME_CQ_FLAGS_PC | NVME_CQ_FLAGS_IEN`).  The unit task harvests,
+drains its port, rings once, unmasks `INTMC`, then `Wait()`s; the ISR
+masks and signals on every completion.  Nothing spins.  Without an IRQ
+(`polling_mode`) a 1 ms `timer.device` tick does the waking while I/O is
+in flight.  Admin commands are still polled in `NVMe_AdminCmd`, which
+masks vector 0 on entry and restores it on exit only if it found it
+unmasked; the ISR claims admin CQEs too, so an admin completion can never
+be an unclaimed level interrupt.  Before v1.70 the CQs were created with
+`IEN=0` and the unit task yield-polled at full CPU for the life of every
+I/O; see `docs/review_2026-09-03_memory_perf.md`.
 
 **Why the mask matters:** if `INTMC` is used to unmask the admin vector
 while admin is polled, the first admin CQE asserts level-triggered INTx
@@ -381,9 +391,12 @@ docs/
 ### End-to-end validated
 
 - [x] Boot banner + per-controller init on all supported platforms
-- [x] Admin command completion (polled; INTMS bit 0 permanently masked)
+- [x] Admin command completion (polled; vector 0 masked for the duration)
 - [x] Identify Controller / Namespace response parsing
-- [x] I/O queue creation with `IEN=0` (no NVMe IRQs ever fire)
+- [x] I/O queue creation with `IEN=1`; one claimed interrupt per completion
+      on QEMU (v1.70)
+- [x] Explicit cache maintenance on every device-shared buffer (v1.70;
+      only provable on a non-coherent machine, see the review)
 - [x] CMD_READ / CMD_WRITE end-to-end; AmigaDiskBench 265–279 MB/s sustained
 - [x] mounter.library announce — NVMe partition appears on Workbench
 - [x] INTx ISR — shared-line compatible, returns not-ours for non-NVMe IRQs

@@ -5,13 +5,15 @@
  *
  * Called once per controller from _manager_Init after that controller's
  * admin-queue bring-up.  For each active NSID returned by Identify
- * CNS=2 (capped at NVME_MAX_UNITS_PER_CTRL):
+ * CNS=2 (capped at NVME_MAX_UNITS_PER_CTRL and at the number of I/O
+ * queue pairs the controller granted in Set Features 0x07):
  *
- *   1. AllocVec the NVMeUnit; record flat unit_num, nsid, queue_id,
- *      and back-pointers (ctrl + dev_base).
+ *   1. AllocVec the NVMeUnit (MEMF_SHARED: the ISR and every BeginIO
+ *      caller read it); record flat unit_num, nsid, queue_id, and
+ *      back-pointers (ctrl + dev_base).
  *   2. Identify Namespace (CNS=0) — populates block_size / total_blocks.
- *   3. Allocate the I/O SQ and CQ (page-aligned, MEMF_SHARED, DMA-mapped).
- *   4. Admin Create I/O CQ, then Admin Create I/O SQ.
+ *   3. Allocate the I/O SQ and CQ (device-shared, see nvme_dma.h).
+ *   4. Admin Create I/O CQ (IEN=1), then Admin Create I/O SQ.
  *   5. Add unit to devBase->global_units[] and announce via mounter.
  *
  * Unit tasks are NOT spawned here — they start lazily on first Open().
@@ -28,6 +30,15 @@
 #include <interfaces/mounter.h>
 #include <libraries/mounter.h>
 
+static void free_unit(struct NVMeBase *devBase, struct NVMeUnit *unit)
+{
+    struct ExecIFace *IExec = devBase->IExec;
+    NVMe_DmaBufFree(devBase, &unit->io_sq);
+    NVMe_DmaBufFree(devBase, &unit->io_cq);
+    IExec->FreeVec(unit);
+    NVME_LEAK_DEC(nvme_leak_vec);
+}
+
 ULONG DiscoverUnits(struct NVMeController *ctrl)
 {
     struct NVMeBase  *devBase = ctrl->dev_base;
@@ -41,6 +52,14 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
         return 0;
     }
 
+    /* One I/O queue pair per unit; never more than the controller granted. */
+    if (count > ctrl->io_queues_avail) {
+        DLOG(IExec, "[nvme.device:discovery] ctrl %lu: %lu namespaces but"
+                    " only %lu I/O queue pair(s) granted — exposing %lu\n",
+             ctrl->ctrl_idx, count, ctrl->io_queues_avail, ctrl->io_queues_avail);
+        count = ctrl->io_queues_avail;
+    }
+
     ULONG brought_up = 0;
 
     for (ULONG i = 0; i < count; i++) {
@@ -52,8 +71,8 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
         }
 
         struct NVMeUnit *unit = IExec->AllocVecTags(sizeof(struct NVMeUnit),
-            AVT_Type,  MEMF_PRIVATE,
-            AVT_Clear, 0,
+            AVT_Type,           MEMF_SHARED,
+            AVT_ClearWithValue, 0,
             TAG_DONE);
         if (!unit) {
             DLOG(IExec, "[nvme.device:discovery] AllocVec NVMeUnit failed\n");
@@ -69,101 +88,41 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
         unit->dev_base    = devBase;
 
         if (!NVMe_IdentifyNamespace(ctrl, unit)) {
-            IExec->FreeVec(unit);
-            NVME_LEAK_DEC(nvme_leak_vec);
+            free_unit(devBase, unit);
             continue;
         }
 
         /* A namespace with NSZE=0 has no addressable blocks — exposing
          * it as a unit would only produce LBA-out-of-range errors on
-         * every access.  Skip it (seen with zero-length backing files
-         * under QEMU; also matches inactive namespaces on real drives). */
+         * every access.  Skip it. */
         if (unit->total_blocks == 0) {
             DLOG(IExec, "[nvme.device:discovery] ctrl %lu NS %lu has zero"
                         " capacity — skipping\n", ctrl->ctrl_idx, nsids[i]);
-            IExec->FreeVec(unit);
-            NVME_LEAK_DEC(nvme_leak_vec);
+            free_unit(devBase, unit);
             continue;
         }
 
         ULONG sq_bytes = NVME_IO_QUEUE_DEPTH * NVME_SQE_SIZE;
         ULONG cq_bytes = NVME_IO_QUEUE_DEPTH * NVME_CQE_SIZE;
 
-        unit->io_sq = IExec->AllocVecTags(sq_bytes,
-            AVT_Type,      MEMF_SHARED,
-            AVT_Alignment, ctrl->page_size,
-            AVT_Clear,     0, TAG_DONE);
-        if (unit->io_sq) NVME_LEAK_INC(nvme_leak_vec);
-        unit->io_cq = IExec->AllocVecTags(cq_bytes,
-            AVT_Type,      MEMF_SHARED,
-            AVT_Alignment, ctrl->page_size,
-            AVT_Clear,     0, TAG_DONE);
-        if (unit->io_cq) NVME_LEAK_INC(nvme_leak_vec);
-        if (!unit->io_sq || !unit->io_cq) {
+        /* The controller reads the SQ and writes the CQ. */
+        if (!NVMe_DmaBufAlloc(devBase, &unit->io_sq, sq_bytes,
+                              DMA_ReadFromRAM, ctrl->page_size, TRUE) ||
+            !NVMe_DmaBufAlloc(devBase, &unit->io_cq, cq_bytes,
+                              0, ctrl->page_size, TRUE)) {
             DLOG(IExec, "[nvme.device:discovery] I/O queue alloc failed"
                         " for NS %lu\n", nsids[i]);
-            if (unit->io_sq) { IExec->FreeVec(unit->io_sq); NVME_LEAK_DEC(nvme_leak_vec); }
-            if (unit->io_cq) { IExec->FreeVec(unit->io_cq); NVME_LEAK_DEC(nvme_leak_vec); }
-            IExec->FreeVec(unit); NVME_LEAK_DEC(nvme_leak_vec);
+            free_unit(devBase, unit);
             continue;
         }
 
-        ULONG sq_ents = IExec->StartDMA(unit->io_sq, sq_bytes, DMA_ReadFromRAM);
-        if (sq_ents == 0) {
-            DLOG(IExec, "[nvme.device:discovery] StartDMA(io_sq) refused"
-                        " for NS %lu\n", nsids[i]);
-            IExec->FreeVec(unit->io_sq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit->io_cq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit);        NVME_LEAK_DEC(nvme_leak_vec);
-            continue;
-        }
-        NVME_LEAK_INC(nvme_leak_dma);
-        struct DMAEntry *sq_dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY,
-            ASODMAE_NumEntries, sq_ents, TAG_DONE);
-        if (sq_dma) NVME_LEAK_INC(nvme_leak_dmaentry);
-        ULONG cq_ents = IExec->StartDMA(unit->io_cq, cq_bytes, DMA_ReadFromRAM);
-        if (cq_ents == 0) {
-            DLOG(IExec, "[nvme.device:discovery] StartDMA(io_cq) refused"
-                        " for NS %lu\n", nsids[i]);
-            if (sq_dma) { IExec->FreeSysObject(ASOT_DMAENTRY, sq_dma); NVME_LEAK_DEC(nvme_leak_dmaentry); }
-            IExec->EndDMA(unit->io_sq, sq_bytes, DMA_ReadFromRAM); NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->io_sq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit->io_cq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit);        NVME_LEAK_DEC(nvme_leak_vec);
-            continue;
-        }
-        NVME_LEAK_INC(nvme_leak_dma);
-        struct DMAEntry *cq_dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY,
-            ASODMAE_NumEntries, cq_ents, TAG_DONE);
-        if (cq_dma) NVME_LEAK_INC(nvme_leak_dmaentry);
-
-        if (!sq_dma || !cq_dma) {
-            if (sq_dma) { IExec->FreeSysObject(ASOT_DMAENTRY, sq_dma); NVME_LEAK_DEC(nvme_leak_dmaentry); }
-            if (cq_dma) { IExec->FreeSysObject(ASOT_DMAENTRY, cq_dma); NVME_LEAK_DEC(nvme_leak_dmaentry); }
-            IExec->EndDMA(unit->io_sq, sq_bytes, DMA_ReadFromRAM); NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->EndDMA(unit->io_cq, cq_bytes, DMA_ReadFromRAM); NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->io_sq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit->io_cq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit);        NVME_LEAK_DEC(nvme_leak_vec);
-            continue;
-        }
-
-        IExec->GetDMAList(unit->io_sq, sq_bytes, DMA_ReadFromRAM, sq_dma);
-        IExec->GetDMAList(unit->io_cq, cq_bytes, DMA_ReadFromRAM, cq_dma);
-        unit->io_sq_phys  = (ULONG)sq_dma[0].PhysicalAddress;
-        unit->io_cq_phys  = (ULONG)cq_dma[0].PhysicalAddress;
-        unit->io_cq_phase = 1;
-
-        /* Physical addresses are captured; free the entry arrays. */
-        IExec->FreeSysObject(ASOT_DMAENTRY, sq_dma); NVME_LEAK_DEC(nvme_leak_dmaentry);
-        IExec->FreeSysObject(ASOT_DMAENTRY, cq_dma); NVME_LEAK_DEC(nvme_leak_dmaentry);
+        unit->io_sq_tail    = 0;
+        unit->io_cq_head    = 0;
+        unit->io_cq_phase   = 1;
+        unit->io_cq_isr_pos = (1u << 16) | 0u;
 
         if (!NVMe_CreateIOCQ(ctrl, unit) || !NVMe_CreateIOSQ(ctrl, unit)) {
-            IExec->EndDMA(unit->io_sq, sq_bytes, DMA_ReadFromRAM); NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->EndDMA(unit->io_cq, cq_bytes, DMA_ReadFromRAM); NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->io_sq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit->io_cq); NVME_LEAK_DEC(nvme_leak_vec);
-            IExec->FreeVec(unit);        NVME_LEAK_DEC(nvme_leak_vec);
+            free_unit(devBase, unit);
             continue;
         }
 
@@ -190,9 +149,11 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
 
     if (IMounter) {
         for (ULONG i = ctrl->num_units - brought_up; i < ctrl->num_units; i++) {
+            struct NVMeUnit *u = ctrl->units[i];
             DLOG(IExec, "[nvme.device:discovery] Announcing unit %lu\n",
-                 ctrl->units[i]->unit_num);
-            IMounter->AnnounceDeviceTags(DEVNAME, ctrl->units[i]->unit_num, TAG_END);
+                 u->unit_num);
+            u->announced = IMounter->AnnounceDeviceTags(DEVNAME, u->unit_num,
+                                                        TAG_END) ? TRUE : FALSE;
         }
         IExec->DropInterface((struct Interface *)IMounter);
     } else {

@@ -6,19 +6,30 @@
  * The task owns:
  *   - unit->io_port         — message port BeginIO PutMsg's to
  *   - unit->inflight[]      — NVME_MAX_INFLIGHT command slots
- *   - bounce_bufs[]/_phys[] — pre-pinned DMA-mapped bounce buffers
- *   - prp_list_pages[]      — one pre-allocated PRP list page per slot
+ *   - unit->bounce[]        — pre-pinned bounce buffers
+ *   - unit->prp_list[]      — one pre-allocated PRP list page per slot
+ *   - unit->timer_*         — a timer.device request for ticks/deadlines
+ *
+ * Event loop (interrupt-driven): harvest, drain the port, ring once,
+ * harvest again, unmask INTMC, Wait().  The ISR masks the vector and
+ * signals us on every completion; nothing spins.  With no IRQ
+ * available the same loop sleeps on a 1 ms timer.device tick while
+ * I/O is in flight and on Wait() when idle.  A 1 s watchdog tick
+ * while I/O is in flight retires commands older than
+ * NVME_IO_TIMEOUT_SECS (nvme_io.c).
  *
  * Startup uses a one-shot handshake (NVMeTaskStartMsg passed through
  * the new task's tc_UserData) so UnitTask_Start blocks until the task
  * has claimed its resources.  Shutdown raises SIGBREAKF_CTRL_C and
- * busy-waits for the task to clear unit->task.
+ * waits on an ack signal.
  *
  * HD_SCSICMD is handled here because NVMe is not SCSI but several
  * Workbench tools (Media Toolbox, HDToolbox, SFSCheck) still expect
  * SCSI responses.  We synthesise INQUIRY (standard + VPD 0x00/0x80/
- * 0x83), READ CAPACITY 10, TEST UNIT READY; anything else returns
- * CHECK CONDITION with ILLEGAL REQUEST sense.
+ * 0x83), READ CAPACITY 10/16, TEST UNIT READY, SYNCHRONIZE CACHE;
+ * MODE SENSE/SELECT, LOG SENSE, UNMAP and ATA PASS-THROUGH live in
+ * src/scsi_cmds/.  Anything else returns CHECK CONDITION with
+ * ILLEGAL REQUEST sense.
  */
 
 #include "unit_task.h"
@@ -28,11 +39,21 @@
 #include "nvme_scsi.h"
 #include <exec/exec.h>
 #include <exec/memory.h>
+#include <devices/timer.h>
 #include <devices/trackdisk.h>
 #include <devices/scsidisk.h>
 #include <devices/newstyle.h>
 #include <libraries/mounter.h>
 #include <string.h>
+
+/* Above the filesystem handlers that feed us (SFS runs at 10/11), below
+ * input.device (20).  A completion handler at priority 0 would be
+ * preempted by every user task for a full quantum. */
+#define NVME_UNIT_TASK_PRI   10
+#define NVME_UNIT_TASK_STACK 16384
+
+/* Watchdog tick while I/O is in flight and interrupts do the waking. */
+#define NVME_WATCHDOG_TICK_US  1000000u
 
 /* ------------------------------------------------------------------ */
 /* Start message — passed via tc_UserData for handshake               */
@@ -45,10 +66,6 @@ struct NVMeTaskStartMsg {
     ULONG            ready_mask; /* signal mask to send to parent when ready */
     LONG             ready_bit;  /* signal bit allocated by parent */
 };
-
-/* ------------------------------------------------------------------ */
-/* Unit task dispatch — handle a single IOStdReq from the message port */
-/* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
 /* HD_SCSICMD: synthesize SCSI responses for Media Toolbox et al.     */
@@ -386,43 +403,25 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
 /* The pipeline has NVME_MAX_INFLIGHT slots.  When a burst of async    */
 /* requests exceeds that, the correct behaviour is to WAIT for a slot  */
 /* (the caller used SendIO precisely because it wants queueing), not   */
-/* to fail with IOERR_UNITBUSY — a filesystem driving more than 16     */
-/* concurrent requests would otherwise see spurious I/O errors.        */
-/*                                                                      */
-/* We are on the unit task, so completions don't need us to be in      */
-/* Wait(): poll-harvest until a slot frees.  The shadow SQ tail may    */
-/* hold batched-but-unpublished SQEs (the event loop defers the        */
-/* doorbell), so ring FIRST — otherwise the very commands that will    */
-/* free the slots are invisible to the controller and this would spin  */
-/* until the timeout.  Bounded poll so a dead controller still fails.  */
+/* to fail with IOERR_UNITBUSY.  The shadow SQ tail may hold batched-  */
+/* but-unpublished SQEs, so ring FIRST — otherwise the very commands   */
+/* that will free the slots are invisible to the controller.           */
 /* ------------------------------------------------------------------ */
 
-static BOOL wait_for_free_slot(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                               struct ExecIFace *IExec)
+static BOOL wait_for_free_slot(struct NVMeBase *devBase, struct NVMeUnit *unit)
 {
     NVMeIO_RingSQ(unit);   /* publish anything batched so it can complete */
-
-    for (LONG poll = 0; poll < 5000000; poll++) {
-        for (int i = 0; i < NVME_MAX_INFLIGHT; i++)
-            if (unit->inflight[i].ioreq == NULL)
-                return TRUE;
-        NVMeIO_Harvest(devBase, unit);
-        if (unit->ctrl->irq_installed)
-            nvme_w32(unit->ctrl->iobase + NVME_REG_INTMC, 1);
-        /* Yield so the device model (QEMU TCG) / other tasks can run. */
-        IExec->Forbid();
-        IExec->Permit();
-    }
-    return FALSE;
+    return NVMeIO_WaitUntil(devBase, unit, NVMeIO_AnySlotFree, NULL,
+                            NVME_IO_TIMEOUT_SECS);
 }
 
 /* ------------------------------------------------------------------ */
 /* Read/Write dispatch with MDTS chunking                              */
 /*                                                                      */
 /* If the transfer exceeds the controller's max_transfer_bytes (MDTS), */
-/* split into multiple NVMe commands. Each chunk is submitted async     */
-/* and then poll-harvested before sending the next. The original        */
-/* IOStdReq is replied once all chunks complete (or on first error).    */
+/* split into multiple NVMe commands. Each chunk is submitted and then */
+/* waited for before sending the next.  The original IOStdReq is       */
+/* replied once all chunks complete (or on first error).               */
 /* ------------------------------------------------------------------ */
 
 static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
@@ -440,12 +439,12 @@ static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
         LONG rc = NVMeIO_SubmitNoRing(devBase, unit, ioreq, is_write);
         if (rc == -1) {
             unit->stats.unitbusy_hits++;
-            if (wait_for_free_slot(devBase, unit, IExec))
+            if (wait_for_free_slot(devBase, unit))
                 rc = NVMeIO_SubmitNoRing(devBase, unit, ioreq, is_write);
         }
         if (rc == 0) return; /* async — Harvest will ReplyMsg */
         if (rc == -1)
-            ioreq->io_Error = IOERR_UNITBUSY;   /* pipeline dead for ~5 s */
+            ioreq->io_Error = IOERR_UNITBUSY;   /* pipeline dead for 30 s */
         IExec->ReplyMsg((struct Message *)ioreq);
         return;
     }
@@ -486,7 +485,7 @@ static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
         if (rc == -1) {
             /* Pipeline full of other requests — wait for a slot. */
             unit->stats.unitbusy_hits++;
-            if (wait_for_free_slot(devBase, unit, IExec))
+            if (wait_for_free_slot(devBase, unit))
                 rc = NVMeIO_Submit(devBase, unit, ioreq, is_write);
         }
         if (rc != 0) {
@@ -511,53 +510,18 @@ static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
             break;
         }
 
-        /* Suppress the normal ReplyMsg for this chunk: we synchronously
-         * poll-harvest the slot from inside the unit task, exactly like
+        /* Suppress the normal ReplyMsg for this chunk: we wait for the
+         * slot from inside the unit task, exactly like
          * NVMeIO_SubmitAndWait does, and reply the IORequest ourselves
-         * once all chunks are done.  (An earlier version redirected
-         * mn_ReplyPort to unit->io_port and discarded a message with
-         * GetMsg — but GetMsg pops the port HEAD, which could be an
-         * unrelated IORequest that arrived mid-chunk, silently losing
-         * it and hanging its caller.)  Harvest only ever runs on this
+         * once all chunks are done.  Harvest only ever runs on this
          * task, so setting the flag after Submit is race-free. */
         unit->inflight[slot].suppress_reply = TRUE;
 
-        /* Poll-harvest until Harvest consumes this slot.  Yield via
-         * Forbid/Permit between passes (under QEMU TCG the device
-         * emulation needs the guest CPU to yield before it can post
-         * the CQE) and re-unmask INTMC in case the ISR masked INTMS
-         * during the poll. */
-        for (LONG poll = 0; poll < 5000000; poll++) {
-            NVMeIO_Harvest(devBase, unit);
-            if (unit->inflight[slot].ioreq == NULL)
-                break;
-            if (unit->ctrl->irq_installed)
-                nvme_w32(unit->ctrl->iobase + NVME_REG_INTMC, 1);
-            IExec->Forbid();
-            IExec->Permit();
-        }
-
-        if (unit->inflight[slot].ioreq != NULL) {
-            /* Timeout — command stuck.  Release the slot together with
-             * any direct-DMA pin it still holds, or the user buffer
-             * stays cache-inhibited forever. */
-            struct NVMeInflight *inf = &unit->inflight[slot];
-            if (!inf->use_bounce && inf->dma_list) {
-                BOOL  is_pool   = (inf->dma_flags & 0x80000000u) != 0;
-                ULONG end_flags = inf->dma_flags & ~0x80000000u;
-                IExec->EndDMA(inf->dma_buf, inf->dma_size, end_flags);
-                NVME_LEAK_DEC(nvme_leak_dma);
-                if (!is_pool) {
-                    IExec->FreeSysObject(ASOT_DMAENTRY, inf->dma_list);
-                    NVME_LEAK_DEC(nvme_leak_dmaentry);
-                }
-                inf->dma_list = NULL;
-            }
-            inf->suppress_reply = FALSE;
-            inf->ioreq = NULL;
-            if (unit->stats.inflight_current > 0)
-                unit->stats.inflight_current--;
-            unit->stats.err_timeout++;
+        if (!NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot,
+                              NVME_IO_TIMEOUT_SECS)) {
+            /* Timed out: park the slot (it releases the DMA pin and
+             * issues Abort); the request is failed as a whole. */
+            NVMeIO_TimeoutSlot(devBase, unit, slot);
             ioreq->io_Error = IOERR_ABORTED;
             break;
         }
@@ -621,7 +585,7 @@ static void dispatch_ioreq(struct NVMeBase *devBase, struct NVMeUnit *unit,
         LONG rc = NVMeIO_Flush(devBase, unit, ioreq);
         if (rc == -1) {
             unit->stats.unitbusy_hits++;
-            if (wait_for_free_slot(devBase, unit, IExec))
+            if (wait_for_free_slot(devBase, unit))
                 rc = NVMeIO_Flush(devBase, unit, ioreq);
         }
         if (rc == 0) return;
@@ -703,6 +667,61 @@ static void dispatch_ioreq(struct NVMeBase *devBase, struct NVMeUnit *unit,
 }
 
 /* ------------------------------------------------------------------ */
+/* timer.device for the unit task                                      */
+/* ------------------------------------------------------------------ */
+
+static BOOL open_unit_timer(struct ExecIFace *IExec, struct NVMeUnit *unit)
+{
+    unit->timer_ok      = FALSE;
+    unit->timer_pending = FALSE;
+
+    unit->timer_port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+    if (!unit->timer_port)
+        return FALSE;
+
+    unit->timer_req = IExec->AllocSysObjectTags(ASOT_IOREQUEST,
+        ASOIOR_Size,      sizeof(struct TimeRequest),
+        ASOIOR_ReplyPort, unit->timer_port,
+        TAG_DONE);
+    if (!unit->timer_req) {
+        IExec->FreeSysObject(ASOT_PORT, unit->timer_port);
+        unit->timer_port = NULL;
+        return FALSE;
+    }
+
+    if (IExec->OpenDevice("timer.device", UNIT_MICROHZ,
+                          (struct IORequest *)unit->timer_req, 0) != 0) {
+        IExec->FreeSysObject(ASOT_IOREQUEST, unit->timer_req);
+        IExec->FreeSysObject(ASOT_PORT, unit->timer_port);
+        unit->timer_req  = NULL;
+        unit->timer_port = NULL;
+        return FALSE;
+    }
+
+    unit->timer_mask = 1UL << unit->timer_port->mp_SigBit;
+    unit->timer_ok   = TRUE;
+    return TRUE;
+}
+
+static void close_unit_timer(struct ExecIFace *IExec, struct NVMeUnit *unit)
+{
+    if (!unit->timer_ok)
+        return;
+    if (unit->timer_pending) {
+        IExec->AbortIO((struct IORequest *)unit->timer_req);
+        IExec->WaitIO((struct IORequest *)unit->timer_req);
+        unit->timer_pending = FALSE;
+    }
+    IExec->CloseDevice((struct IORequest *)unit->timer_req);
+    IExec->FreeSysObject(ASOT_IOREQUEST, unit->timer_req);
+    IExec->FreeSysObject(ASOT_PORT, unit->timer_port);
+    unit->timer_req  = NULL;
+    unit->timer_port = NULL;
+    unit->timer_mask = 0;
+    unit->timer_ok   = FALSE;
+}
+
+/* ------------------------------------------------------------------ */
 /* Unit task entry point                                               */
 /* ------------------------------------------------------------------ */
 
@@ -722,6 +741,7 @@ static void unit_task_entry(void)
     struct NVMeUnit *unit      = startMsg->unit;
     struct Task     *parent    = startMsg->parent_task;
     ULONG            ready_mask = startMsg->ready_mask;
+    struct NVMeController *ctrl = unit->ctrl;
 
     /* Allocate message port */
     unit->io_port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
@@ -749,66 +769,67 @@ static void unit_task_entry(void)
     unit->io_signal_mask = 1UL << sig;
     unit->io_wait_task   = self; /* ISR will signal self */
 
+    /* timer.device: polling tick + deadlines.  Failure is not fatal —
+     * NVMeIO_Sleep falls back to a yield-poll. */
+    if (!open_unit_timer(IExec, unit))
+        DLOG(IExec, "[nvme.device:task%lu] timer.device unavailable —"
+                    " yield-poll fallback\n", unit->unit_num);
+
     /* Signal parent that we're ready */
     IExec->Signal(parent, ready_mask);
 
-    /* Main event loop — hybrid ISR + yield-poll, also the sole path
-     * when running in polling-mode.
-     *
-     * QEMU TCG (single-threaded emulation) does not reliably deliver
-     * NVMe INTx interrupts: the bottom-half that posts CQEs may not
-     * run until the guest CPU yields.  A pure Wait()-based design
-     * deadlocks because Wait() only returns when a signal is set, but
-     * QEMU can't fire the ISR until the guest yields — circular
-     * dependency.
-     *
-     * Solution: when I/O is inflight, use SetSignal to poll for
-     * signals and yield via Forbid()/Permit() between harvest
-     * attempts.  This lets QEMU's main loop run (processing BHs and
-     * asserting INTx) while keeping the task responsive to new
-     * messages and any signal the ISR may raise.  When no I/O is
-     * inflight, block in Wait() to avoid burning CPU.
-     *
-     * The same loop is also the polling-mode fallback: when no IRQ
-     * was installed (unit->ctrl->polling_mode == TRUE), the ISR-signal
-     * bit never fires, and the yield-poll is the sole driver of CQ
-     * consumption.  The io_signal_mask is left in the wait mask
-     * either way — it's harmless in polling-mode (never raised) and
-     * necessary in IRQ-mode. */
-    ULONG wait_mask = unit->io_port_mask | unit->io_signal_mask | SIGBREAKF_CTRL_C;
+    ULONG extra_mask = unit->io_port_mask | SIGBREAKF_CTRL_C;
+    struct IOStdReq *req;
 
+    /* Main event loop.
+     *
+     * IRQ mode: the ISR masks vector 0 and signals us on every
+     * completion; we harvest, unmask INTMC, and Wait().  The unmask
+     * happens BEFORE the sleep so a CQE that landed after our last
+     * harvest re-asserts the level line and wakes us immediately.
+     * While I/O is in flight a 1 s watchdog tick retires commands that
+     * have exceeded NVME_IO_TIMEOUT_SECS.
+     *
+     * Polling mode (no IRQ): identical, except that a 1 ms timer.device
+     * tick does the waking while I/O is in flight.
+     *
+     * Either way an idle unit sits in Wait() and costs nothing. */
     while (!unit->task_shutdown) {
-        ULONG signals;
+        /* Always harvest first — handles ISR wakeup and stray CQEs */
+        NVMeIO_Harvest(devBase, unit);
 
-        /* Check if any inflight I/O is pending */
-        BOOL has_inflight = FALSE;
-        for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-            if (unit->inflight[i].ioreq != NULL) { has_inflight = TRUE; break; }
+        /* Dispatch pending I/O requests.  dispatch_ioreq may submit an
+         * NVMe SQE via the no-ring primitive; we snapshot io_sq_tail
+         * before the drain and ring the doorbell exactly once if any
+         * SQEs were queued.  Callers that need an immediate doorbell
+         * write (Flush, the chunked path) ring themselves; the second
+         * ring here is a no-op write of the same value. */
+        UWORD tail_before = unit->io_sq_tail;
+        while ((req = (struct IOStdReq *)IExec->GetMsg(unit->io_port)) != NULL) {
+            dispatch_ioreq(devBase, unit, req);
         }
+        if (unit->io_sq_tail != tail_before)
+            NVMeIO_RingSQ(unit);
 
-        if (has_inflight) {
-            /* Yield-poll: check for signals without blocking, yield to
-             * let QEMU process NVMe completions, then harvest. */
-            signals = IExec->SetSignal(0, wait_mask);
-            if (signals & wait_mask) {
-                /* Clear the signals we're handling */
-                IExec->SetSignal(0, signals & wait_mask);
-            }
-            if (!(signals & wait_mask)) {
-                /* No signals yet — yield CPU so QEMU can process BHs,
-                 * then try harvesting directly. */
-                IExec->Forbid();
-                IExec->Permit();
-                NVMeIO_Harvest(devBase, unit);
-                /* Unmask INTMC in case ISR masked during yield */
-                if (unit->ctrl->irq_installed)
-                    nvme_w32(unit->ctrl->iobase + NVME_REG_INTMC, 1);
-                continue; /* re-check inflight and signals */
-            }
-        } else {
-            /* No inflight I/O — safe to block until next event */
-            signals = IExec->Wait(wait_mask);
-        }
+        /* Harvest again to catch fast completions and to retire anything
+         * that has been waiting too long. */
+        NVMeIO_Harvest(devBase, unit);
+        NVMeIO_CheckTimeouts(devBase, unit);
+
+        BOOL has_inflight = unit->zombies != 0;
+        for (int i = 0; i < NVME_MAX_INFLIGHT && !has_inflight; i++)
+            if (unit->inflight[i].ioreq != NULL) has_inflight = TRUE;
+
+        ULONG tick = 0;
+        if (has_inflight)
+            tick = ctrl->irq_installed ? NVME_WATCHDOG_TICK_US : NVME_POLL_TICK_US;
+
+        /* Unmask before sleeping (never after: an interrupt raised while
+         * we were masked would otherwise have nobody to wake). */
+        if (ctrl->irq_installed)
+            nvme_w32(ctrl->iobase + NVME_REG_INTMC, 1);
+
+        ULONG signals = NVMeIO_Sleep(devBase, unit, extra_mask, tick);
 
         if (signals & SIGBREAKF_CTRL_C)
             break;
@@ -817,60 +838,20 @@ static void unit_task_entry(void)
                 unit->unit_num, signals,
                 (signals & unit->io_signal_mask) ? "ISR " : "",
                 (signals & unit->io_port_mask)   ? "MSG " : "",
-                (signals & SIGBREAKF_CTRL_C)     ? "CTRL_C " : "");
-
-        /* Always harvest completions first — handles ISR wakeup */
-        NVMeIO_Harvest(devBase, unit);
-
-        /* Dispatch pending I/O requests.  dispatch_ioreq may submit an
-         * NVMe SQE via the no-ring primitive in nvme_io.c; each path
-         * that ends in NVMeIO_SubmitNoRing bumps the shadow SQ tail but
-         * leaves the doorbell alone.  We snapshot io_sq_tail before the
-         * drain and, after draining, ring the doorbell exactly once if
-         * any SQEs were queued.  This collapses N doorbell writes into
-         * one for a burst of N messages.
-         *
-         * Callers that need an immediate doorbell write (Flush, any
-         * path that uses the convenience NVMeIO_Submit wrapper) are
-         * unaffected — they ring themselves inline and we just observe
-         * the same tail here, turning the second ring into a no-op
-         * write of the same value. */
-        if (signals & unit->io_port_mask) {
-            UWORD tail_before = unit->io_sq_tail;
-            struct IOStdReq *req;
-            while ((req = (struct IOStdReq *)IExec->GetMsg(unit->io_port)) != NULL) {
-                dispatch_ioreq(devBase, unit, req);
-            }
-            if (unit->io_sq_tail != tail_before)
-                NVMeIO_RingSQ(unit);
-            /* Harvest again after submitting to catch fast completions */
-            NVMeIO_Harvest(devBase, unit);
-        }
-
-        /* No post-submit spin-poll here on purpose.  An experiment in
-         * v1.63/v1.64 added a bounded Harvest spin after the doorbell
-         * ring to catch immediate completions; on QEMU TCG — which
-         * runs guest CPU and device emulation on the same thread —
-         * the spin starved QEMU's main loop exactly when it needed to
-         * progress the NVMe DMA, producing 11–13 % read regressions.
-         * The outer loop's Forbid/Permit-based yield-poll already
-         * handles fast completions correctly and gives QEMU the CPU
-         * it needs.  See Session 10 in docs/history.md. */
-
-        /* Ensure NVMe interrupts are unmasked before looping.
-         * Writing INTMC when INTMS is already clear is harmless (NVMe spec). */
-        if (unit->ctrl->irq_installed)
-            nvme_w32(unit->ctrl->iobase + NVME_REG_INTMC, 1);
+                (signals & unit->timer_mask)     ? "TICK " : "");
     }
 
     DLOG(IExec, "[nvme.device:task%lu] exit: draining port\n", unit->unit_num);
 
     /* Drain any pending I/O with abort */
-    struct IOStdReq *req;
     while ((req = (struct IOStdReq *)IExec->GetMsg(unit->io_port)) != NULL) {
         req->io_Error = IOERR_ABORTED;
         IExec->ReplyMsg((struct Message *)req);
     }
+
+    /* Stop the ISR from signalling a task that is about to vanish. */
+    unit->io_wait_task = NULL;
+    close_unit_timer(IExec, unit);
 
     DLOG(IExec, "[nvme.device:task%lu] exit: freeing port+signal\n", unit->unit_num);
 
@@ -879,7 +860,6 @@ static void unit_task_entry(void)
     IExec->FreeSysObject(ASOT_PORT, unit->io_port);
     NVME_LEAK_DEC(nvme_leak_port);
     unit->io_port        = NULL;
-    unit->io_wait_task   = NULL;
     unit->io_signal_mask = 0;
 
     DLOG(IExec, "[nvme.device:task%lu] exit: clearing unit->task (terminating)\n",
@@ -904,162 +884,55 @@ static void unit_task_entry(void)
 /* UnitTask_Start / UnitTask_Shutdown                                  */
 /* ------------------------------------------------------------------ */
 
+static void free_unit_buffers(struct NVMeBase *devBase, struct NVMeUnit *unit)
+{
+    struct ExecIFace *IExec = devBase->IExec;
+
+    for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
+        NVMe_DmaBufFree(devBase, &unit->bounce[i]);
+        NVMe_DmaBufFree(devBase, &unit->prp_list[i]);
+        if (unit->dma_entry_pool[i]) {
+            IExec->FreeSysObject(ASOT_DMAENTRY, unit->dma_entry_pool[i]);
+            NVME_LEAK_DEC(nvme_leak_dmaentry);
+            unit->dma_entry_pool[i] = NULL;
+        }
+    }
+    unit->dma_entry_pool_capacity = 0;
+    NVMe_DmaBufFree(devBase, &unit->dsm);
+}
+
 BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
 {
     struct ExecIFace    *IExec     = devBase->IExec;
     struct UtilityIFace *IUtility  = devBase->IUtility;
     ULONG                page_size = unit->ctrl->page_size;
 
-    /* Allocate pre-pinned bounce buffers and PRP list pages.
-     *
-     * We deliberately keep the DMA mapping LIVE for the lifetime of
-     * the unit task — StartDMA at task startup, no EndDMA until
-     * shutdown.  This was v1.47's pattern and it is known-good on
-     * QEMU Pegasos2.  The alternative (EndDMA with DMAF_NoModify +
-     * explicit CacheClearE in nvme_io.c)
-     * turned out to cause I/O hangs on the first CMD_READ — the exact
-     * cache-attribute state after DMAF_NoModify is not sufficiently
-     * predictable across the bridge + MMU interaction on this
-     * platform to risk it. */
+    /* Bounce buffers and PRP list pages, one per inflight slot.  Both
+     * are pinned for the unit's lifetime; neither is cache-inhibited by
+     * that (nvme_dma.h).  The bounce stays cacheable on purpose — an
+     * uncached 64 KiB CopyMem would cost far more than the flush the
+     * I/O path does per transfer.  The PRP page is a candidate for CI. */
     for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-        unit->bounce_bufs[i] = IExec->AllocVecTags(NVME_BOUNCE_SIZE,
-            AVT_Type,      MEMF_SHARED,
-            AVT_Alignment, page_size,
-            AVT_Clear,     0, TAG_DONE);
-        if (!unit->bounce_bufs[i]) goto fail;
-        NVME_LEAK_INC(nvme_leak_vec);
-
-        ULONG entries = IExec->StartDMA(unit->bounce_bufs[i], NVME_BOUNCE_SIZE, DMA_ReadFromRAM);
-        if (entries == 0) {
-            /* StartDMA reported no entries — treat as no-dma-started;
-             * NULL the buffer pointer so the fail path doesn't try to
-             * EndDMA a non-mapped buffer. */
-            IExec->FreeVec(unit->bounce_bufs[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->bounce_bufs[i] = NULL;
+        if (!NVMe_DmaBufAlloc(devBase, &unit->bounce[i], NVME_BOUNCE_SIZE,
+                              0, page_size, FALSE))
             goto fail;
-        }
-        NVME_LEAK_INC(nvme_leak_dma);
-        struct DMAEntry *dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY,
-            ASODMAE_NumEntries, entries, TAG_DONE);
-        if (!dma) {
-            IExec->EndDMA(unit->bounce_bufs[i], NVME_BOUNCE_SIZE, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->bounce_bufs[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->bounce_bufs[i] = NULL;
+        if (!NVMe_DmaBufAlloc(devBase, &unit->prp_list[i], page_size,
+                              DMA_ReadFromRAM, page_size, TRUE))
             goto fail;
-        }
-        NVME_LEAK_INC(nvme_leak_dmaentry);
-        IExec->GetDMAList(unit->bounce_bufs[i], NVME_BOUNCE_SIZE, DMA_ReadFromRAM, dma);
-        unit->bounce_phys[i] = (ULONG)dma[0].PhysicalAddress;
-        IExec->FreeSysObject(ASOT_DMAENTRY, dma);
-        NVME_LEAK_DEC(nvme_leak_dmaentry);
-
-        /* Intentionally NO EndDMA here — the buffer stays DMA-pinned
-         * (and hence cache-inhibited) until UnitTask_Shutdown.  Both
-         * the CPU and the NVMe controller see the same bytes without
-         * any explicit cache flushing. */
-
-        unit->prp_list_pages[i] = IExec->AllocVecTags(page_size,
-            AVT_Type,      MEMF_SHARED,
-            AVT_Alignment, page_size,
-            AVT_Clear,     0, TAG_DONE);
-        if (!unit->prp_list_pages[i]) goto fail;
-        NVME_LEAK_INC(nvme_leak_vec);
-
-        ULONG prp_entries = IExec->StartDMA(unit->prp_list_pages[i], page_size, DMA_ReadFromRAM);
-        if (prp_entries == 0) {
-            IExec->FreeVec(unit->prp_list_pages[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->prp_list_pages[i] = NULL;
-            goto fail;
-        }
-        NVME_LEAK_INC(nvme_leak_dma);
-        struct DMAEntry *prp_dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY,
-            ASODMAE_NumEntries, prp_entries, TAG_DONE);
-        if (!prp_dma) {
-            IExec->EndDMA(unit->prp_list_pages[i], page_size, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->prp_list_pages[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->prp_list_pages[i] = NULL;
-            goto fail;
-        }
-        NVME_LEAK_INC(nvme_leak_dmaentry);
-        IExec->GetDMAList(unit->prp_list_pages[i], page_size, DMA_ReadFromRAM, prp_dma);
-        unit->prp_list_phys[i] = (ULONG)prp_dma[0].PhysicalAddress;
-        IExec->FreeSysObject(ASOT_DMAENTRY, prp_dma);
-        NVME_LEAK_DEC(nvme_leak_dmaentry);
-
-        /* Same policy as the bounce buffer — leave the PRP list page
-         * DMA-pinned (hence cache-inhibited) for the unit task's
-         * lifetime.  `stwbrx` writes in Submit already bypass the
-         * cache, but keeping the page CI also means the device never
-         * reads stale data on its PRP-list dereference. */
     }
+
+    /* Per-unit DSM (Dataset Management) range-descriptor page.  Failure
+     * is non-fatal: the UNMAP handler refuses with CHECK CONDITION. */
+    if (!NVMe_DmaBufAlloc(devBase, &unit->dsm, page_size,
+                          DMA_ReadFromRAM, page_size, TRUE))
+        DPRINTF(IExec, "[nvme.device:unit_task] DSM page alloc failed — TRIM disabled\n");
 
     /* Pre-allocate one DMAEntry array per inflight slot so the direct-
      * DMA path in NVMeIO_Submit does not need an AllocSysObjectTags
-     * call on every I/O.  Capacity must cover the worst-case number of
-     * physical fragments a single NVMe command can span: that is
-     * max_transfer_bytes / page_size pages of data plus one extra to
-     * cover an unaligned start.  We never expect to exceed this, but
-     * NVMeIO_Submit retains a per-I/O AllocSysObject fallback just in
-     * case.
-     *
-     * Failure to allocate the pool is NON-fatal — we leave
-     * dma_entry_pool[i] = NULL and the Submit path will fall back to
-     * per-I/O AllocSysObject for every direct-DMA request on that
-     * slot.  Correctness is preserved; only the perf win is lost. */
-    /* Per-unit DSM (Dataset Management) range-descriptor buffer.
-     * One page is plenty — NVME_DSM_MAX_RANGES × 16 bytes = 4 KiB, the
-     * NVMe spec limit.  Pinned DMA for unit lifetime, same pattern as
-     * the bounce buffers.  Allocation failure is non-fatal: the UNMAP
-     * handler refuses with CHECK CONDITION if dsm_buf is NULL. */
+     * call on every I/O.  Failure is non-fatal (per-I/O fallback). */
     {
-        unit->dsm_buf = IExec->AllocVecTags(page_size,
-            AVT_Type,      MEMF_SHARED,
-            AVT_Alignment, page_size,
-            AVT_Clear,     0, TAG_DONE);
-        if (unit->dsm_buf) {
-            NVME_LEAK_INC(nvme_leak_vec);
-            ULONG dsm_entries = IExec->StartDMA(unit->dsm_buf, page_size, DMA_ReadFromRAM);
-            if (dsm_entries == 0) {
-                IExec->FreeVec(unit->dsm_buf);
-                NVME_LEAK_DEC(nvme_leak_vec);
-                unit->dsm_buf  = NULL;
-                unit->dsm_phys = 0;
-                DPRINTF(IExec, "[nvme.device:unit_task] DSM buf StartDMA returned 0 — TRIM disabled\n");
-            } else {
-                NVME_LEAK_INC(nvme_leak_dma);
-                struct DMAEntry *dsm_dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY,
-                    ASODMAE_NumEntries, dsm_entries, TAG_DONE);
-                if (!dsm_dma) {
-                    IExec->EndDMA(unit->dsm_buf, page_size, DMA_ReadFromRAM);
-                    NVME_LEAK_DEC(nvme_leak_dma);
-                    IExec->FreeVec(unit->dsm_buf);
-                    NVME_LEAK_DEC(nvme_leak_vec);
-                    unit->dsm_buf  = NULL;
-                    unit->dsm_phys = 0;
-                } else {
-                    NVME_LEAK_INC(nvme_leak_dmaentry);
-                    IExec->GetDMAList(unit->dsm_buf, page_size, DMA_ReadFromRAM, dsm_dma);
-                    unit->dsm_phys = (ULONG)dsm_dma[0].PhysicalAddress;
-                    IExec->FreeSysObject(ASOT_DMAENTRY, dsm_dma);
-                    NVME_LEAK_DEC(nvme_leak_dmaentry);
-                    /* No EndDMA — buffer stays DMA-pinned for unit lifetime. */
-                }
-            }
-        } else {
-            unit->dsm_phys = 0;
-            DPRINTF(IExec, "[nvme.device:unit_task] DSM buf alloc failed — TRIM disabled\n");
-        }
-    }
-
-    {
-        ULONG max_xfer       = unit->ctrl->max_transfer_bytes;
-        ULONG worst_frags    = (max_xfer + page_size - 1) / page_size + 1u;
+        ULONG max_xfer    = unit->ctrl->max_transfer_bytes;
+        ULONG worst_frags = (max_xfer + page_size - 1) / page_size + 1u;
         unit->dma_entry_pool_capacity = worst_frags;
 
         for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
@@ -1067,18 +940,20 @@ BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
                 ASODMAE_NumEntries, worst_frags, TAG_DONE);
             if (unit->dma_entry_pool[i]) {
                 NVME_LEAK_INC(nvme_leak_dmaentry);
-            } else {
-                /* Log once — subsequent nulls are noise.  Not a fatal
-                 * error, just a performance degradation. */
-                if (i == 0) {
-                    DPRINTF(IExec, "[nvme.device:unit_task] dma_entry_pool alloc"
-                            " failed (worst_frags=%lu) — falling back to per-I/O\n",
-                            worst_frags);
-                }
+            } else if (i == 0) {
+                DPRINTF(IExec, "[nvme.device:unit_task] dma_entry_pool alloc"
+                        " failed (worst_frags=%lu) — falling back to per-I/O\n",
+                        worst_frags);
             }
         }
-
     }
+
+    /* Reset the pipeline bookkeeping for this (re)start. */
+    for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
+        unit->inflight[i].ioreq  = NULL;
+        unit->inflight[i].zombie = FALSE;
+    }
+    unit->zombies = 0;
 
     /* Allocate a ready signal bit in the current (parent) task */
     LONG ready_bit = IExec->AllocSignal(-1);
@@ -1094,14 +969,16 @@ BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
 
     unit->task_shutdown = FALSE;
 
-    /* Build a per-unit task name */
-    char task_name[32];
-    IUtility->SNPrintf(task_name, sizeof(task_name), "nvme.device unit %lu", unit->unit_num);
+    /* The task name lives in the (MEMF_SHARED) unit: CreateTask keeps
+     * the pointer, it does not copy the string. */
+    IUtility->SNPrintf(unit->task_name, sizeof(unit->task_name),
+                       "nvme.device unit %lu", unit->unit_num);
 
     /* Create the unit task under Forbid so we can set tc_UserData before it runs */
     struct Task *t;
     IExec->Forbid();
-    t = IExec->CreateTaskTags(task_name, 0, unit_task_entry, 16384, TAG_DONE);
+    t = IExec->CreateTaskTags(unit->task_name, NVME_UNIT_TASK_PRI,
+                              unit_task_entry, NVME_UNIT_TASK_STACK, TAG_DONE);
     if (t) {
         t->tc_UserData = &startMsg;
         unit->task = t;
@@ -1120,47 +997,13 @@ BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
     if (!unit->io_port) {
         /* Task failed to initialise */
         unit->task = NULL;
-        return FALSE;
+        goto fail;
     }
 
     return TRUE;
 
 fail:
-    /* Partial-init cleanup.  Tear down any DMA pins we already acquired
-     * before returning FALSE.  Indexing by the per-slot pointers is
-     * exact — StartDMA is never issued until the AllocVec succeeds, so
-     * a non-NULL buffer pointer implies a live DMA mapping. */
-    for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-        if (unit->bounce_bufs[i]) {
-            IExec->EndDMA(unit->bounce_bufs[i], NVME_BOUNCE_SIZE, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->bounce_bufs[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->bounce_bufs[i] = NULL;
-        }
-        if (unit->prp_list_pages[i]) {
-            IExec->EndDMA(unit->prp_list_pages[i], page_size, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->prp_list_pages[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->prp_list_pages[i] = NULL;
-        }
-        if (unit->dma_entry_pool[i]) {
-            IExec->FreeSysObject(ASOT_DMAENTRY, unit->dma_entry_pool[i]);
-            NVME_LEAK_DEC(nvme_leak_dmaentry);
-            unit->dma_entry_pool[i] = NULL;
-        }
-    }
-    unit->dma_entry_pool_capacity = 0;
-    /* Release DSM pin before bailing. */
-    if (unit->dsm_buf) {
-        IExec->EndDMA(unit->dsm_buf, page_size, DMA_ReadFromRAM);
-        NVME_LEAK_DEC(nvme_leak_dma);
-        IExec->FreeVec(unit->dsm_buf);
-        NVME_LEAK_DEC(nvme_leak_vec);
-        unit->dsm_buf  = NULL;
-        unit->dsm_phys = 0;
-    }
+    free_unit_buffers(devBase, unit);
     return FALSE;
 }
 
@@ -1177,16 +1020,13 @@ void UnitTask_Shutdown(struct NVMeBase *devBase, struct NVMeUnit *unit)
     }
 
     /* Signal handshake.  We can't just busy-wait on unit->task because
-     * the unit task runs at the same priority as us — Forbid/Permit is
-     * a nest-count barrier, NOT a yield, so the unit task would never
-     * get scheduled.  Instead we block in Wait() while the unit task
-     * signals us back before it clears unit->task. */
+     * Forbid/Permit is a nest-count barrier, NOT a yield.  Instead we
+     * block in Wait() while the unit task signals us back before it
+     * clears unit->task. */
     LONG ack_bit = IExec->AllocSignal(-1);
     if (ack_bit < 0) {
         DLOG(IExec, "[nvme.device:shutdown] AllocSignal failed —"
                     " falling back to spin\n");
-        /* Last-resort fallback: the spin will still waste CPU but at
-         * least won't leak a signal bit on the caller. */
         unit->shutdown_ack_task = NULL;
         unit->shutdown_ack_mask = 0;
         unit->task_shutdown = TRUE;
@@ -1195,6 +1035,7 @@ void UnitTask_Shutdown(struct NVMeBase *devBase, struct NVMeUnit *unit)
             IExec->Forbid();
             IExec->Permit();
         }
+        free_unit_buffers(devBase, unit);
         return;
     }
 
@@ -1218,37 +1059,6 @@ void UnitTask_Shutdown(struct NVMeBase *devBase, struct NVMeUnit *unit)
 
     DLOG(IExec, "[nvme.device:shutdown] ack received — task=%p\n", unit->task);
 
-    /* Release the persistent DMA pins first, then the backing memory. */
-    ULONG page_size = unit->ctrl->page_size;
-    for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-        if (unit->bounce_bufs[i]) {
-            IExec->EndDMA(unit->bounce_bufs[i], NVME_BOUNCE_SIZE, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->bounce_bufs[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->bounce_bufs[i] = NULL;
-        }
-        if (unit->prp_list_pages[i]) {
-            IExec->EndDMA(unit->prp_list_pages[i], page_size, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->prp_list_pages[i]);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->prp_list_pages[i] = NULL;
-        }
-        if (unit->dma_entry_pool[i]) {
-            IExec->FreeSysObject(ASOT_DMAENTRY, unit->dma_entry_pool[i]);
-            NVME_LEAK_DEC(nvme_leak_dmaentry);
-            unit->dma_entry_pool[i] = NULL;
-        }
-    }
-    unit->dma_entry_pool_capacity = 0;
-    /* Symmetric release of the DSM pin. */
-    if (unit->dsm_buf) {
-        IExec->EndDMA(unit->dsm_buf, page_size, DMA_ReadFromRAM);
-        NVME_LEAK_DEC(nvme_leak_dma);
-        IExec->FreeVec(unit->dsm_buf);
-        NVME_LEAK_DEC(nvme_leak_vec);
-        unit->dsm_buf  = NULL;
-        unit->dsm_phys = 0;
-    }
+    /* Release the persistent DMA pins, then the backing memory. */
+    free_unit_buffers(devBase, unit);
 }

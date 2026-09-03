@@ -17,7 +17,7 @@
  *
  * Prerequisites checked on every call:
  *   - Controller advertised ONCS.DSM (Identify byte 520 bit 2).
- *   - Unit successfully allocated dsm_buf at UnitTask_Start.
+ *   - Unit successfully allocated its DSM page (unit->dsm) at UnitTask_Start.
  *   - The CDB's ANCHOR bit (byte 1 bit 0) is clear — we don't support
  *     anchoring (it's a WRITE SAME-style precondition, not applicable
  *     to TRIM).
@@ -83,7 +83,7 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
     }
 
     /* Feature gate: unit must have its DSM range-descriptor buffer. */
-    if (!unit->dsm_buf || unit->dsm_phys == 0) {
+    if (!unit->dsm.virt || unit->dsm.phys == 0) {
         scsi->scsi_Status = 2;
         NVMe_SCSI_FillSense(scsi, NVME_SSK_ILLEGAL_REQUEST, 0x20, 0x00);
         ioreq->io_Error = HFERR_BadStatus;
@@ -166,7 +166,7 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
      *                         slba[8..15] LE.
      * We write LE directly with stwbrx to account for PPC big-endian host. */
     UBYTE *src  = param + 8;
-    UBYTE *dst  = (UBYTE *)unit->dsm_buf;
+    UBYTE *dst  = (UBYTE *)unit->dsm.virt;
 
     for (ULONG i = 0; i < n_desc; i++) {
         uint64 slba    = be64_read(src + 0);
@@ -180,6 +180,9 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
         src += 16;
         dst += 16;
     }
+    /* The controller reads the range page: push the descriptors out of
+     * the cache before the doorbell (nvme_dma.h rule 1). */
+    NVMe_DmaFlush(&unit->dsm, 0, n_desc * 16u);
 
     /* Build the DSM SQE.  PRP1 points at the pinned range-descriptor
      * page; PRP2 is zero because the data fits in one page (256 * 16
@@ -188,7 +191,7 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
     memset(&sqe, 0, sizeof(sqe));
     sqe.cdw0    = NVME_CMD_DSM;                 /* cid embedded by SubmitAndWait */
     sqe.nsid    = unit->nsid;
-    sqe.prp1_lo = unit->dsm_phys;
+    sqe.prp1_lo = unit->dsm.phys;
     sqe.prp1_hi = 0;
     sqe.cdw10   = (ULONG)(n_desc - 1) & 0xFFu;
     sqe.cdw11   = NVME_DSM_ATTR_AD;

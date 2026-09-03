@@ -2,7 +2,7 @@
 
 A native AmigaOS 4.1 Final Edition block-device driver for NVMe SSDs on PCIe — partition, format, mount, and boot from NVMe namespaces.
 
-**Status:** Beta (v1.68) — validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); real-hardware confirmation pending on the X1000 and X5000, the only models with a free PCIe slot for an NVMe drive.
+**Status:** Beta (v1.70) — validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
 
 > ⚠️ **Beta — actively under development.** Expect bugs and rough
 > edges; do not rely on it for anything important. Use at your own
@@ -291,6 +291,17 @@ model:
 
 Recent milestones:
 
+- **1.70** — full code review against the SDK autodocs and the ExecSG
+  kernel: device-shared memory kept coherent by explicit cache
+  maintenance (the old "pinned means cache-inhibited" assumption was
+  false, and is the Sam460ex failure); interrupt-driven completion
+  (IEN=1, Wait()-based unit task, timer.device tick fallback) instead of
+  a spinning poll; time-based timeouts with zombie slots and Admin Abort;
+  PCI Lock, Number of Queues negotiation, reset callback, deferred
+  AddIntServer, corrected MMIO barriers
+- **1.69** — first real-hardware feedback: CAP.DSTRD decode fix,
+  boot-hang hardening, INTx-disable deferred to first Open, release-build
+  abort reasons, installer hotfix
 - **1.68** — code-review hardening: held-request handling in
   `TD_ADDCHANGEINT`/`TD_REMOVE` (no more silent overwrite or orphaned
   requests), explicit 16-bit NLB ceiling guard on the submit path

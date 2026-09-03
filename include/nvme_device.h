@@ -2,6 +2,7 @@
 #define NVME_DEVICE_H
 
 #include <devices/scsidisk.h>
+#include <devices/timer.h>
 #include <devices/trackdisk.h>
 #include <exec/devices.h>
 #include <exec/interrupts.h>
@@ -22,6 +23,7 @@
 #include "version.h"
 #include "nvme.h"
 #include "nvme_debug.h"
+#include "nvme_dma.h"
 #include "nvme_leak.h"
 #include "nvme_platform.h"
 #include "nvme_stats.h"
@@ -34,6 +36,13 @@ struct NVMeInflight {
     struct IOStdReq *ioreq;         /* waiting IORequest, NULL = slot free */
     UWORD            cmd_id;        /* NVMe command ID assigned to this slot */
     BOOL             is_write;      /* TRUE = write (for bounce copy-back) */
+
+    /* A command that timed out has had its IORequest replied, but the
+     * controller still owns the CID.  The slot stays reserved ("zombie")
+     * until its CQE finally arrives — Harvest clears the flag — so a
+     * late completion can never be matched to a new request that
+     * happened to take the same slot. */
+    BOOL             zombie;
 
     /* Direct-DMA path state.  `dma_list` points at the slot's
      * pre-allocated DMAEntry pool (NVMeUnit.dma_entry_pool[slot]) once
@@ -57,14 +66,13 @@ struct NVMeInflight {
 
     /* When TRUE, Harvest must NOT ReplyMsg the IORequest — a synchronous
      * caller inside the unit task (e.g. NVMeIO_SubmitAndWait used by the
-     * SCSI SYNCHRONIZE CACHE / UNMAP handlers) is poll-harvesting the
-     * slot itself and will take care of the reply.  Harvest still does
+     * SCSI SYNCHRONIZE CACHE / UNMAP handlers) is waiting on the slot
+     * itself and will take care of the reply.  Harvest still does
      * status translation, stats bookkeeping, and slot release. */
     BOOL             suppress_reply;
 
-    /* For latency tracking — EClock snapshot taken at Submit time,
-     * consumed at Harvest.  A 64-bit tick count lives across the two
-     * halves of a DoIO. */
+    /* For latency tracking — time-base snapshot taken at Submit time,
+     * consumed at Harvest. */
     uint32           submit_ticks_hi;
     uint32           submit_ticks_lo;
 };
@@ -77,6 +85,9 @@ struct NVMeController;
 
 /* ------------------------------------------------------------------ */
 /* NVMeUnit — one per NVMe namespace (AmigaOS device unit)             */
+/*                                                                      */
+/* Allocated MEMF_SHARED: it is read by the ISR, by the unit task, and  */
+/* by every task that calls BeginIO.                                    */
 /* ------------------------------------------------------------------ */
 
 struct NVMeUnit {
@@ -87,19 +98,25 @@ struct NVMeUnit {
 
     /* Geometry (populated from Identify Namespace) */
     ULONG            block_size;    /* bytes per LBA */
-    uint64            total_blocks;  /* total LBAs */
+    uint64           total_blocks;  /* total LBAs */
     ULONG            block_shift;   /* log2(block_size) */
 
-    /* Per-unit I/O queues (queue ID = local_idx + 1 within controller) */
-    APTR             io_sq;         /* virtual address, MEMF_SHARED */
-    APTR             io_cq;         /* virtual address, MEMF_SHARED */
-    ULONG            io_sq_phys;    /* physical address */
-    ULONG            io_cq_phys;
+    /* Per-unit I/O queues (queue ID = local_idx + 1 within controller).
+     * Device-shared memory: see nvme_dma.h for the coherency rules. */
+    struct NVMeDmaBuf io_sq;        /* controller reads (DMA_ReadFromRAM) */
+    struct NVMeDmaBuf io_cq;        /* controller writes (flags 0) */
     UWORD            io_sq_tail;    /* next slot to write */
     UWORD            io_cq_head;    /* next slot to read */
     UBYTE            io_cq_phase;   /* expected phase bit */
     UWORD            queue_depth;   /* number of entries (NVME_IO_QUEUE_DEPTH) */
     UWORD            queue_id;      /* NVMe queue ID (1..NVME_MAX_UNITS_PER_CTRL) */
+
+    /* Single-word snapshot of (phase << 16 | head) for the ISR.  Head and
+     * phase are two fields updated one after the other by Harvest; an
+     * ISR that read them torn could judge a pending CQE "not ours" on a
+     * level-triggered line, which is the unclaimed-interrupt storm.  One
+     * aligned 32-bit store is atomic, so the ISR reads only this. */
+    volatile ULONG   io_cq_isr_pos;
 
     /* Unit task.  `task` and `task_shutdown` are touched by two tasks
      * at a time (parent + unit task); `volatile` stops the compiler
@@ -111,6 +128,7 @@ struct NVMeUnit {
     ULONG            io_signal_mask; /* ISR signals this bit to wake task */
     struct Task     *io_wait_task;   /* = task once started; ISR checks this */
     volatile BOOL    task_shutdown;
+    char             task_name[32];  /* CreateTask keeps the pointer; must outlive Start */
 
     /* Shutdown handshake: parent AllocSignals a bit in its own task,
      * hands the mask + task pointer to the unit task, then Wait()s on
@@ -120,23 +138,32 @@ struct NVMeUnit {
     struct Task     *shutdown_ack_task;
     ULONG            shutdown_ack_mask;
 
+    /* timer.device, opened by the unit task.  One TR_ADDREQUEST is ever
+     * outstanding (timer_pending); it serves as the polling-mode CQ tick
+     * when no IRQ is installed and as the deadline for every bounded
+     * wait.  timer_ok FALSE (OpenDevice failed) selects the legacy
+     * yield-poll instead. */
+    struct MsgPort     *timer_port;
+    struct TimeRequest *timer_req;
+    ULONG               timer_mask;
+    BOOL                timer_pending;
+    BOOL                timer_ok;
+
     /* I/O pipeline (NVME_MAX_INFLIGHT inflight slots) */
     struct NVMeInflight inflight[NVME_MAX_INFLIGHT];
+    ULONG            zombies;        /* slots parked after a timeout */
 
-    /* Pre-allocated bounce buffers (one per inflight slot, NVME_BOUNCE_SIZE each) */
-    APTR             bounce_bufs[NVME_MAX_INFLIGHT];
-    ULONG            bounce_phys[NVME_MAX_INFLIGHT];
-    ULONG            bounce_dma_entries[NVME_MAX_INFLIGHT];
+    /* Pre-allocated bounce buffers (one per inflight slot, NVME_BOUNCE_SIZE
+     * each).  Cacheable: the write side flushes after CopyMem-in, the
+     * read side flushes before CopyMem-out (nvme_dma.h rules 1 and 2). */
+    struct NVMeDmaBuf bounce[NVME_MAX_INFLIGHT];
 
-    /* Pre-allocated PRP list pages (one per inflight slot, 4KB each, MEMF_SHARED) */
-    APTR             prp_list_pages[NVME_MAX_INFLIGHT];
-    ULONG            prp_list_phys[NVME_MAX_INFLIGHT];
+    /* Pre-allocated PRP list pages (one per inflight slot, one page each). */
+    struct NVMeDmaBuf prp_list[NVME_MAX_INFLIGHT];
 
     /* Pre-allocated DMAEntry pool, one array per inflight slot.  The
      * direct-DMA path in NVMeIO_Submit reuses these instead of issuing
-     * AllocSysObjectTags(ASOT_DMAENTRY) / FreeSysObject per I/O — a
-     * measurable win on large transfers where the AllocSysObject
-     * overhead is a meaningful fraction of end-to-end latency.
+     * AllocSysObjectTags(ASOT_DMAENTRY) / FreeSysObject per I/O.
      *
      * Capacity is sized in UnitTask_Start to cover the worst-case
      * number of physical fragments a single NVMe command can span,
@@ -147,16 +174,12 @@ struct NVMeUnit {
     struct DMAEntry *dma_entry_pool[NVME_MAX_INFLIGHT];
     ULONG            dma_entry_pool_capacity; /* entries per slot */
 
-    /* Per-unit DSM (Dataset Management / TRIM) range descriptor buffer.
-     * One 4 KiB page, allocated MEMF_SHARED at UnitTask_Start and left
-     * DMA-pinned for the unit's lifetime (same pattern as the bounce
-     * buffers).  Holds up to NVME_DSM_MAX_RANGES 16-byte descriptors;
-     * the SCSI UNMAP handler fills it on demand, issues one DSM command
-     * per UNMAP request, and the pin stays live across commands.  Only
-     * one DSM can be in flight at a time per unit (the unit task is
-     * single-threaded against this buffer). */
-    APTR             dsm_buf;
-    ULONG            dsm_phys;
+    /* Per-unit DSM (Dataset Management / TRIM) range descriptor page.
+     * Holds up to NVME_DSM_MAX_RANGES 16-byte descriptors; the SCSI
+     * UNMAP handler fills it on demand and issues one DSM command per
+     * UNMAP request.  Only one DSM can be in flight at a time per unit
+     * (the unit task is single-threaded against this buffer). */
+    struct NVMeDmaBuf dsm;
 
     /* Held change-notification requests (must NOT be replied to until removed) */
     struct IOStdReq *changeint_req;
@@ -164,6 +187,8 @@ struct NVMeUnit {
 
     /* Per-unit live statistics — updated in the hot paths. */
     struct NVMeUnitStats stats;
+
+    BOOL             announced;      /* mounter AnnounceDevice succeeded */
 
     /* Back-pointers.  `ctrl` is the fast way to reach admin queues,
      * BAR0, and IRQ state; `dev_base` is kept for codepaths that need
@@ -187,6 +212,7 @@ struct NVMeController {
     struct PCIDevice        *pciDevice;
     struct PCIResourceRange *bar0;          /* NVMe register region */
     ULONG                    iobase;        /* CPU-mapped MMIO base */
+    BOOL                     pci_locked;    /* Lock(PCI_LOCK_EXCLUSIVE) held */
 
     /* Admin-command serialisation. */
     struct SignalSemaphore   io_lock;
@@ -197,30 +223,31 @@ struct NVMeController {
     ULONG                    page_size;     /* host page size */
     ULONG                    max_transfer_bytes;  /* MDTS-derived cap */
     UWORD                    io_queue_depth; /* min(NVME_IO_QUEUE_DEPTH, MQES+1) */
+    ULONG                    io_queues_avail; /* I/O queue pairs granted by Set Features 0x07 */
 
     /* Admin SQ/CQ pair (one per controller). */
-    APTR                     admin_sq;
-    APTR                     admin_cq;
-    ULONG                    admin_sq_phys;
-    ULONG                    admin_cq_phys;
-    struct DMAEntry         *admin_sq_dma;
-    struct DMAEntry         *admin_cq_dma;
+    struct NVMeDmaBuf        admin_sq;      /* controller reads */
+    struct NVMeDmaBuf        admin_cq;      /* controller writes */
     UWORD                    admin_sq_tail;
     UWORD                    admin_cq_head;
     UBYTE                    admin_cq_phase;
     UWORD                    next_cmd_id;
+    volatile ULONG           admin_cq_isr_pos;  /* (phase << 16 | head) for the ISR */
+    BOOL                     admin_dead;    /* an admin command timed out: stop issuing Aborts */
 
-    /* Shared 4 KiB Identify scratch buffer. */
-    APTR                     identify_buf;
-    ULONG                    identify_phys;
-    struct DMAEntry         *identify_dma;
+    /* Shared 4 KiB Identify / Get Log Page scratch buffer. */
+    struct NVMeDmaBuf        identify;
 
     /* Units belonging to this controller, local indexing. */
     struct NVMeUnit         *units[NVME_MAX_UNITS_PER_CTRL];
     ULONG                    num_units;
 
-    /* Interrupt state. */
+    /* Interrupt state.  The server is installed at the first Open of a
+     * unit on this controller (not at resident init) so the boot phase
+     * never enables a shared interrupt chain before every other driver
+     * on it has initialised. */
     struct Interrupt         irq_handler;
+    BOOL                     irq_attempted; /* InstallNVMeInterrupt ran once */
     BOOL                     irq_installed;
     ULONG                    irq_vector;
     BOOL                     polling_mode;
@@ -280,6 +307,12 @@ struct NVMeBase {
 
     /* Host platform identification (shared by all controllers). */
     NVMePlatform             platform;
+
+    /* exec reset callback: CC.SHN normal shutdown on ColdReboot so the
+     * SSD commits its volatile write cache and does not count an
+     * unsafe shutdown. */
+    struct Interrupt         reset_cb;
+    BOOL                     reset_cb_installed;
 };
 
 /* ------------------------------------------------------------------ */
@@ -307,34 +340,37 @@ ULONG                _manager_Release(struct DeviceManagerInterface *Self);
 /*     lwbrx rT, 0, rA   — load word byte-reversed (LE load)           */
 /*     stwbrx rS, 0, rA  — store word byte-reversed (LE store)         */
 /*                                                                      */
-/* Ordering: every MMIO store is followed by a heavy `sync` (aka mbar) */
-/* rather than `eieio`.  Under QEMU TCG, `eieio` is known to be too    */
-/* weak to force the store out of the CPU pipeline before the next     */
-/* instruction reads it back; `sync` is architecturally strict enough  */
-/* to be safe on both QEMU and real hardware.                          */
+/* Ordering: the barrier goes BEFORE the store.  What has to be         */
+/* ordered is the earlier SQE / PRP-list / bounce store relative to the */
+/* doorbell write; PowerPC does not order stores to different addresses */
+/* without a barrier, so a `sync` ahead of every MMIO store is the      */
+/* Linux out_le32 idiom.  Stores to a guarded, cache-inhibited BAR are  */
+/* then performed in program order among themselves.                    */
+/*                                                                      */
+/* Loads: `lwbrx; twi 0,r,0; isync` (Linux in_le32) makes the value    */
+/* architecturally available before any later instruction can be       */
+/* issued, so a CSTS poll cannot be satisfied by a stale speculative    */
+/* load.                                                                */
 /*                                                                      */
 /* DMA buffers (SQE/CQE and PRP data in RAM) are NOT routed through    */
 /* the bridge's endian swap — they travel as raw bytes.  The CPU must  */
 /* therefore write SQEs in LE form (see dma_w32/dma_r32 helpers in     */
-/* nvme_admin.c / nvme_io.c).                                          */
+/* nvme_admin.c / nvme_io.c) and keep them cache-coherent (nvme_dma.h). */
 /* ------------------------------------------------------------------ */
 
 /* Read a 32-bit little-endian register via lwbrx. */
 static inline ULONG nvme_r32(ULONG addr)
 {
     ULONG val;
-    __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(val) : "r"(addr));
+    __asm__ volatile ("lwbrx %0, 0, %1\n\ttwi 0, %0, 0\n\tisync"
+                      : "=r"(val) : "r"(addr) : "memory");
     return val;
 }
 
-/* Write a 32-bit little-endian register via stwbrx + sync.
- * `sync` is a full memory barrier (PowerPC architected; same encoding as
- * `mbar`).  We intentionally pay that cost on every MMIO write — NVMe
- * doorbell writes are rare on the hot path, and correctness under QEMU
- * TCG outweighs the extra cycles. */
+/* Write a 32-bit little-endian register: sync, then stwbrx. */
 static inline void nvme_w32(ULONG addr, ULONG val)
 {
-    __asm__ volatile ("stwbrx %0, 0, %1; sync"
+    __asm__ volatile ("sync\n\tstwbrx %0, 0, %1"
                       : : "r"(val), "r"(addr) : "memory");
 }
 
@@ -342,5 +378,11 @@ static inline void nvme_w32(ULONG addr, ULONG val)
 #define NVME_W32(base, dev, off, v)  nvme_w32((base) + (off), (v))
 #define NVME_W32_DB(pciDev, base, off, v) \
     nvme_w32((base) + (off), (v))
+
+/* Deadline helper: ticks for `secs` seconds of the time base. */
+static inline uint64 nvme_secs_to_ticks(ULONG secs)
+{
+    return (uint64)nvme_eclock_freq() * (uint64)secs;
+}
 
 #endif /* NVME_DEVICE_H */

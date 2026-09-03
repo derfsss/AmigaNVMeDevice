@@ -6,12 +6,16 @@
  * Once all opens have released we walk every controller and unit,
  * freeing resources in strict reverse-allocation order:
  *
+ *   Denounce every announced unit from mounter.library
+ *   Remove the reset callback
  *   For each unit:
- *       Shutdown unit task (frees bounce/PRP pages, message port)
- *       Free unit struct
+ *       Shutdown unit task (frees bounce/PRP pages, message port, timer)
  *   For each controller:
- *       RemoveNVMeInterrupt, CleanupNVMe
- *       Free BAR0 resource range, release PCIDevice
+ *       RemoveNVMeInterrupt, CleanupNVMe (CC.SHN + free admin rings)
+ *   For each unit:
+ *       Free I/O rings and the unit struct
+ *   For each controller:
+ *       Free BAR0 resource range, Unlock + release PCIDevice
  *   Close utility, expansion; DeleteLibrary.
  *
  * Returns the driver seglist on a true unload; returns 0 when deferred.
@@ -22,6 +26,30 @@
 #include "nvme_irq.h"
 #include "unit_task.h"
 #include <exec/exec.h>
+#include <interfaces/mounter.h>
+#include <libraries/mounter.h>
+
+static void denounce_units(struct NVMeBase *devBase)
+{
+    struct ExecIFace *IExec = devBase->IExec;
+
+    struct Library      *MounterBase = IExec->OpenLibrary("mounter.library", 0);
+    struct MounterIFace *IMounter    = MounterBase ?
+        (struct MounterIFace *)IExec->GetInterface(MounterBase, "main", 1, NULL)
+                                                  : NULL;
+    if (IMounter) {
+        for (ULONG u = 0; u < devBase->num_global_units; u++) {
+            struct NVMeUnit *unit = devBase->global_units[u];
+            if (unit && unit->announced) {
+                IMounter->DenounceDevice(DEVNAME, unit->unit_num);
+                unit->announced = FALSE;
+            }
+        }
+        IExec->DropInterface((struct Interface *)IMounter);
+    }
+    if (MounterBase)
+        IExec->CloseLibrary(MounterBase);
+}
 
 BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
 {
@@ -41,6 +69,13 @@ BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
     seglist = devBase->dev_SegList;
     IExec->Remove((struct Node *)devBase);
 
+    denounce_units(devBase);
+
+    if (devBase->reset_cb_installed) {
+        IExec->RemResetCallback(&devBase->reset_cb);
+        devBase->reset_cb_installed = FALSE;
+    }
+
     /* Shut down every unit task first so nothing submits new I/O. */
     for (ULONG u = 0; u < devBase->num_global_units; u++) {
         struct NVMeUnit *unit = devBase->global_units[u];
@@ -58,28 +93,13 @@ BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
         CleanupNVMe(&devBase->controllers[c]);
     }
 
-    /* Free each unit's I/O SQ/CQ backing and release the unit struct.
-     * Walk the flat table since that's the definitive enumeration. */
-    ULONG sq_bytes = NVME_IO_QUEUE_DEPTH * NVME_SQE_SIZE;
-    ULONG cq_bytes = NVME_IO_QUEUE_DEPTH * NVME_CQE_SIZE;
+    /* Free each unit's I/O SQ/CQ backing and release the unit struct. */
     for (ULONG u = 0; u < devBase->num_global_units; u++) {
         struct NVMeUnit *unit = devBase->global_units[u];
         if (!unit) continue;
 
-        if (unit->io_sq) {
-            IExec->EndDMA(unit->io_sq, sq_bytes, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->io_sq);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->io_sq = NULL;
-        }
-        if (unit->io_cq) {
-            IExec->EndDMA(unit->io_cq, cq_bytes, DMA_ReadFromRAM);
-            NVME_LEAK_DEC(nvme_leak_dma);
-            IExec->FreeVec(unit->io_cq);
-            NVME_LEAK_DEC(nvme_leak_vec);
-            unit->io_cq = NULL;
-        }
+        NVMe_DmaBufFree(devBase, &unit->io_sq);
+        NVMe_DmaBufFree(devBase, &unit->io_cq);
 
         IExec->FreeVec(unit);
         NVME_LEAK_DEC(nvme_leak_vec);
@@ -96,6 +116,10 @@ BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
             if (ctrl->bar0) {
                 ctrl->pciDevice->FreeResourceRange(ctrl->bar0);
                 NVME_LEAK_DEC(nvme_leak_resource);
+            }
+            if (ctrl->pci_locked) {
+                ctrl->pciDevice->Unlock();
+                ctrl->pci_locked = FALSE;
             }
             devBase->IPCI->FreeDevice(ctrl->pciDevice);
             NVME_LEAK_DEC(nvme_leak_pcidev);

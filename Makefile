@@ -41,11 +41,20 @@ ifeq ($(NO_SMART),1)
     SMART_FLAG :=
 endif
 
+# Cache-inhibited rings via IMMU->SetMemoryAttrs (hash-MMU platforms only,
+# readback-gated).  Off by default: the per-access flush path is correct
+# everywhere and changes fewer variables on first real-hardware runs.
+# Enable with `make RING_CI=1`.  See include/nvme_mmu.h.
+RING_CI_FLAG :=
+ifeq ($(RING_CI),1)
+    RING_CI_FLAG := -DNVME_RING_CI
+endif
+
 COMMON_CFLAGS = -O2 -Wall -I./include \
                 -fno-tree-loop-distribute-patterns \
                 -DBUILD_DATE='"$(BUILD_DATE)"' \
                 -DBUILD_TIME='"$(BUILD_TIME)"' \
-                $(SMART_FLAG)
+                $(SMART_FLAG) $(RING_CI_FLAG)
 
 LDFLAGS = -nostartfiles
 
@@ -79,7 +88,7 @@ SRC = src/device.c src/Init.c src/Open.c src/Close.c src/Expunge.c src/BeginIO.c
       src/pci/pci_discovery.c src/pci/platform_detect.c \
       src/scsi_cmds/scsi_ata_passthrough.c src/scsi_cmds/scsi_log_sense.c \
       src/scsi_cmds/scsi_unmap.c src/scsi_cmds/scsi_mode.c \
-      src/nvme_mmu.c src/nvme_status.c src/nvme_leak.c src/nvme_stats.c \
+      src/nvme_mmu.c src/nvme_dma.c src/nvme_status.c src/nvme_leak.c src/nvme_stats.c \
       src/compat.c
 
 REL_OBJ = $(patsubst src/%.c, $(REL_DIR)/%.o, $(SRC))

@@ -4,13 +4,13 @@
 /*
  * nvme_admin.h — Admin Submission/Completion queue command helpers.
  *
- * All admin commands in this driver are serialised via devBase->io_lock
+ * All admin commands in this driver are serialised via ctrl->io_lock
  * and use synchronous polling of the admin CQ phase bit (NVMe 1.4 §4.6).
- * The controller's admin interrupt is kept masked throughout Init so
- * that no IRQ fires before the per-unit tasks are running.
  *
- * Functions here are called only from Init-time code paths
- * (InitNVMe / DiscoverUnits); the I/O hot path never touches admin.
+ * Interrupt vector 0 is masked for the duration of every admin command
+ * and restored afterwards to whatever it was; the ISR also claims (and
+ * masks) an admin CQE it happens to see, so an admin completion can
+ * never be an unclaimed level interrupt on a shared line.
  *
  * NVMe specification references use "NVMe 1.4 §x.y" throughout this
  * code base.  Register field layouts match that revision.
@@ -21,18 +21,23 @@
 /*
  * NVMe_AdminCmd — submit one admin SQE to `ctrl` and poll for its
  * completion.  Caller fills opcode / NSID / PRP / cdwN; this function
- * assigns a command ID, writes the SQE with LE byte-swap, rings the
- * SQ tail doorbell, and spins on the matching CQE phase bit (~5 s
- * timeout).
+ * assigns a command ID, writes the SQE with LE byte-swap, flushes it,
+ * rings the SQ tail doorbell, and polls the matching CQE phase bit for
+ * up to NVME_ADMIN_TIMEOUT_SECS (time-base clock, not iterations).
+ *
+ * dw0_out (may be NULL) receives the CQE's DW0 — the value returned by
+ * Get Features and Set Features (Number of Queues), and the abort
+ * result of Abort.
  *
  * Caller must hold ctrl->io_lock.  Returns the 16-bit status word
  * (0 = success, 0xFFFF = timeout).
  */
-UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe);
+UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
+                    ULONG *dw0_out);
 
 /*
  * NVMe_IdentifyController — Admin Identify, CNS=1.
- * Populates ctrl->identify_buf and extracts MDTS into
+ * Populates ctrl->identify and extracts MDTS into
  * ctrl->max_transfer_bytes.  Returns TRUE on success.
  */
 BOOL NVMe_IdentifyController(struct NVMeController *ctrl);
@@ -45,12 +50,28 @@ ULONG NVMe_IdentifyNSList(struct NVMeController *ctrl, ULONG *nsids, ULONG max_n
  * total_blocks, block_shift on *unit. */
 BOOL NVMe_IdentifyNamespace(struct NVMeController *ctrl, struct NVMeUnit *unit);
 
-/* Admin Create I/O Completion Queue (unit->queue_id). */
+/* Admin Create I/O Completion Queue (unit->queue_id), IEN=1 on vector 0. */
 BOOL NVMe_CreateIOCQ(struct NVMeController *ctrl, struct NVMeUnit *unit);
 
 /* Admin Create I/O Submission Queue, paired with the CQ of the same
  * queue ID. */
 BOOL NVMe_CreateIOSQ(struct NVMeController *ctrl, struct NVMeUnit *unit);
+
+/*
+ * NVMe_SetNumQueues — Set Features 0x07.  Asks for `want` I/O queue
+ * pairs and returns the number the controller actually granted
+ * (min(NSQA, NCQA) + 1, at least 1).  On command failure returns 0 and
+ * the caller decides how to proceed.
+ */
+ULONG NVMe_SetNumQueues(struct NVMeController *ctrl, ULONG want);
+
+/*
+ * NVMe_AbortCmd — Admin Abort (opcode 0x08) for (sqid, cid).  Best
+ * effort: a controller may decline (DW0 bit 0 set) and the command may
+ * still complete later — which is exactly why timed-out slots stay
+ * reserved until their CQE arrives.  Skipped once ctrl->admin_dead.
+ */
+UWORD NVMe_AbortCmd(struct NVMeController *ctrl, UWORD sqid, UWORD cid);
 
 #ifdef ENABLE_SMART
 /* Admin Get Log Page 0x02 (SMART / Health Information, NVMe 1.4 §5.14.1.2).

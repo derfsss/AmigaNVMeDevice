@@ -3,17 +3,32 @@
  *
  * Each NVMeController installs its own IRQ server — `is_Data` points
  * at the owning struct NVMeController, and the ISR only inspects its
- * own controller's unit queues.  On systems with multiple NVMe
- * controllers sharing an INTx line, each ISR claims independently.
+ * own controller's queues.  On systems with multiple NVMe controllers
+ * sharing an INTx line, each ISR claims independently.
  *
  * Runs in interrupt context: no allocations, no DebugPrintF, no locks.
- * Claim criterion: any unit of THIS controller has a CQE whose phase
- * bit matches the expected value.  Admin CQ isn't checked because
- * admin commands are polled.
+ * Claim criterion: any I/O CQ of THIS controller, or its admin CQ, has
+ * a CQE whose phase bit matches the expected value.  The admin CQ is
+ * checked too: admin commands are polled with vector 0 masked, but the
+ * mask is restored afterwards and a shared level line must never be
+ * left with an NVMe completion nobody claims (that is the storm that
+ * froze Pegasos2 in history.md Session 8).
  *
  * On claim: mask INTMS (this controller only) so the IRQ line can
  * de-assert while the task drains; signal each unit task; return 1.
- * Harvest unmasks INTMC after draining.
+ * The unit task unmasks INTMC after harvesting, before it sleeps.
+ *
+ * The CQE peek flushes the line first (nvme_dma.h rule 2); on a
+ * cache-inhibited ring the helper is a no-op.  Queue position is read
+ * from the single-word *_isr_pos snapshots so a torn head/phase pair
+ * can never make us answer "not ours" while the line is asserted.
+ *
+ * Install timing: the server is added at the first Open of a unit on
+ * the controller, not at resident init.  AddIntServer enables the
+ * interrupt chain if we are its first server, and doing that during
+ * the resident phase — before every other driver on a shared line has
+ * initialised — is a plausible X1000 boot-hang mechanism (OpenPIC +
+ * SB600 cascade shared with the GPU).
  */
 
 #include "nvme_irq.h"
@@ -25,7 +40,7 @@
 static inline ULONG isr_dma_r32(const void *addr)
 {
     ULONG val;
-    __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(val) : "r"(addr));
+    __asm__ volatile ("lwbrx %0, 0, %1" : "=r"(val) : "r"(addr) : "memory");
     return val;
 }
 
@@ -36,6 +51,19 @@ volatile ULONG nvme_isr_count    = 0;
 volatile ULONG nvme_isr_claimed  = 0;
 volatile ULONG nvme_isr_not_ours = 0;
 
+/* Does the CQ at `ring` have a pending entry at the (phase,head) pair
+ * packed in `pos`? */
+static inline BOOL cq_has_pending(const struct NVMeDmaBuf *ring, ULONG pos)
+{
+    ULONG head  = pos & 0xFFFFu;
+    ULONG phase = (pos >> 16) & 1u;
+    ULONG off   = head * NVME_CQE_SIZE;
+    NVMe_DmaFlush(ring, off, NVME_CQE_SIZE);
+    ULONG dw3    = isr_dma_r32((const UBYTE *)ring->virt + off + 12);
+    UWORD status = (UWORD)(dw3 >> 16);
+    return NVME_CQE_PHASE(status) == phase;
+}
+
 static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
                               struct ExecBase *exec, APTR data)
 {
@@ -44,21 +72,22 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
 
     nvme_isr_count++;
 
-    /* Peek each of this controller's unit I/O CQ heads. */
     BOOL ours = FALSE;
+
+    /* Peek each of this controller's unit I/O CQ heads. */
     for (ULONG i = 0; i < ctrl->num_units; i++) {
         struct NVMeUnit *unit = ctrl->units[i];
-        if (unit && unit->io_cq) {
-            UBYTE *cq_entry = (UBYTE *)unit->io_cq +
-                              unit->io_cq_head * NVME_CQE_SIZE;
-            ULONG dw3 = isr_dma_r32(cq_entry + 12);
-            UWORD status = (UWORD)(dw3 >> 16);
-            if (NVME_CQE_PHASE(status) == unit->io_cq_phase) {
-                ours = TRUE;
-                break;
-            }
+        if (unit && unit->io_cq.virt &&
+            cq_has_pending(&unit->io_cq, unit->io_cq_isr_pos)) {
+            ours = TRUE;
+            break;
         }
     }
+
+    /* And the admin CQ (polled elsewhere; we only need to mask). */
+    if (!ours && ctrl->admin_cq.virt &&
+        cq_has_pending(&ctrl->admin_cq, ctrl->admin_cq_isr_pos))
+        ours = TRUE;
 
     if (!ours) {
         nvme_isr_not_ours++;
@@ -72,7 +101,9 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
     nvme_w32(ctrl->iobase + NVME_REG_INTMS, 1);
 
     /* Signal every unit task on this controller.  Each one's Harvest
-     * will consume any CQEs on its own CQ and eventually unmask INTMC. */
+     * will consume any CQEs on its own CQ and eventually unmask INTMC.
+     * (An admin completion needs no signal: its poller consumes it and
+     * restores the mask state it found.) */
     struct ExecIFace *IExec =
         (struct ExecIFace *)((struct ExecBase *)*((ULONG *)4))->MainInterface;
     for (ULONG i = 0; i < ctrl->num_units; i++) {
@@ -87,6 +118,8 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
 BOOL InstallNVMeInterrupt(struct NVMeController *ctrl)
 {
     struct ExecIFace *IExec = ctrl->dev_base->IExec;
+
+    ctrl->irq_attempted = TRUE;
 
     /* Default to polling; only clear it on full success. */
     ctrl->polling_mode  = TRUE;

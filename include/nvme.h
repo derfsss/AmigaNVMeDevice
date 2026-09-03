@@ -56,10 +56,7 @@
  * CAP[51:48] = CAP_HI[19:16].  A prior revision decoded DSTRD from
  * CAP_LO[23:20] (reserved bits, read as 0): correct only by accident on
  * DSTRD==0 controllers (incl. QEMU), silently wrong on real silicon
- * reporting a non-zero stride, which misplaces every SQ/CQ doorbell.
- * The CAP_LO MPSMIN macro below is likewise wrong and unused — kept
- * only so external callers don't fail to compile; do not use it. */
-#define NVME_CAP_MPSMIN(cap_lo) (((cap_lo) >> 21) & 0xF)      /* WRONG/UNUSED — see note; real value via NVME_CAP_MPSMIN_HI */
+ * reporting a non-zero stride, which misplaces every SQ/CQ doorbell. */
 
 /* CAP_HI  (CAP[63:32]) */
 #define NVME_CAP_DSTRD_HI(cap_hi)  ((cap_hi) & 0xF)           /* CAP_HI[3:0]   doorbell stride exponent */
@@ -374,5 +371,29 @@ struct nvme_id_ctrl {
 
 #define NVME_SQE_SIZE  64            /* bytes per SQ entry */
 #define NVME_CQE_SIZE  16            /* bytes per CQ entry */
+
+/* ------------------------------------------------------------------ */
+/* Wall-clock budgets                                                  */
+/*                                                                      */
+/* All waits are measured with the PPC time base (nvme_read_tbr) against */
+/* ExecBase->ex_EClockFrequency, never with iteration counts — an       */
+/* iteration budget is a different number of seconds on every CPU.      */
+/* ------------------------------------------------------------------ */
+
+#define NVME_IO_TIMEOUT_SECS      30   /* I/O command (Linux default)          */
+#define NVME_ADMIN_TIMEOUT_SECS   10   /* admin command                        */
+#define NVME_READY_TIMEOUT_MAX_S  20   /* cap on the CAP.TO-scaled ready wait  */
+#define NVME_READY_TIMEOUT_MIN_S   5   /* floor for the same                   */
+#define NVME_SHUTDOWN_TIMEOUT_S    2   /* CC.SHN → CSTS.SHST at Expunge/reset  */
+#define NVME_POLL_TICK_US       1000   /* polling-mode CQ tick (no IRQ)        */
+
+/* Set Features 0x07 (Number of Queues) — CQE DW0 layout: NSQA [15:0],
+ * NCQA [31:16], both zero-based.  cdw11 on submit has the same layout
+ * with the requested counts. */
+#define NVME_NQ_SQ(dw0)   (((dw0) & 0xFFFFu) + 1u)
+#define NVME_NQ_CQ(dw0)   ((((dw0) >> 16) & 0xFFFFu) + 1u)
+
+/* Abort (admin 0x08) — cdw10: SQID [15:0], CID [31:16]. */
+#define NVME_ABORT_CDW10(sqid, cid)  (((ULONG)(sqid) & 0xFFFFu) | ((ULONG)(cid) << 16))
 
 #endif /* NVME_H */

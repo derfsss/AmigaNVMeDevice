@@ -6,6 +6,21 @@
  * DMA bounces, PRP pages, and the message port).  On subsequent opens
  * it just bumps the unit's open_count.
  *
+ * The first open of any unit on a controller also arms interrupts for
+ * that controller, in this order:
+ *
+ *   1. InstallNVMeInterrupt — AddIntServer on the shared INTx line.
+ *      Done here rather than at resident init so we never enable a
+ *      shared interrupt chain before every other driver on it exists
+ *      (the X1000's OpenPIC + SB600 cascade shares the line with the
+ *      GPU).  Note the mounter opens unit 0 during boot, so this is
+ *      still a boot-time event — but a late one.
+ *   2. UnitTask_Start — the task reads ctrl->irq_installed to choose
+ *      between Wait()-driven and timer-tick harvesting, so the install
+ *      must precede it.
+ *   3. Clear PCI INTx-disable — only now is there a harvester for
+ *      whatever the function asserts.
+ *
  * Always clears LIBF_DELEXP — if Expunge was deferred while the device
  * was fully closed, a new open must re-claim it.
  *
@@ -15,6 +30,7 @@
  */
 
 #include "nvme_device.h"
+#include "nvme_irq.h"
 #include "unit_task.h"
 #include <exec/errors.h>
 #include <exec/exec.h>
@@ -52,6 +68,15 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
 
     /* Start unit task on first open */
     if (unit->open_count == 0) {
+        struct NVMeController *ctrl = unit->ctrl;
+
+        if (ctrl && !ctrl->irq_attempted) {
+            InstallNVMeInterrupt(ctrl);
+            DLOG(devBase->IExec, "[nvme.device:Open] ctrl %lu: I/O mode = %s\n",
+                 ctrl->ctrl_idx,
+                 ctrl->polling_mode ? "POLLING (timer tick, no IRQ)" : "IRQ-driven");
+        }
+
         if (!UnitTask_Start(devBase, unit)) {
             DPRINTF(devBase->IExec, "[nvme.device:Open] UnitTask_Start failed for unit %lu\n", unitNum);
             ioreq->io_Error = IOERR_OPENFAIL;
@@ -59,11 +84,8 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
         }
 
         /* A harvester now exists for this controller, so it is finally
-         * safe to let the function drive INTx.  We deliberately left the
-         * PCI INTx-disable bit SET during resident init (pci_discovery.c)
-         * to avoid an unclaimed level-INTx storm during boot; clear it
-         * now, once per controller. */
-        struct NVMeController *ctrl = unit->ctrl;
+         * safe to let the function drive INTx.  The PCI INTx-disable
+         * bit was left SET through resident init (pci_discovery.c). */
         if (ctrl && ctrl->pciDevice && !ctrl->intx_enabled) {
             UWORD cmd = ctrl->pciDevice->ReadConfigWord(PCI_COMMAND);
             cmd &= (UWORD)~PCI_COMMAND_INT_DISABLE;

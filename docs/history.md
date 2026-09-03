@@ -1,5 +1,148 @@
 # nvme.device — Changelog
 
+## Session 16 — 2026-09-03 — v1.70
+
+### Full code review, QEMU investigation, and the fixes
+
+A line-by-line review of every source file against the AmigaOS 4.1 FE
+SDK autodocs (extracted from the Docker toolchain image), the
+reverse-engineered ExecSG kernel in `../Rust_Qemu_ExecSG`, and the
+working `pa6t_eth` X1000 driver.  Written up in
+`docs/review_2026-09-03_memory_perf.md` (findings, evidence tiers, SDK
+interface inventory, QEMU experiments); this entry records what
+changed.  The v1.69 tree had been sitting uncommitted since June; its
+diff was saved to `build/v169-baseline.patch` before any v1.70 edit so
+the two change sets stay separable.
+
+**The two findings that change behaviour on real hardware**
+
+1. **Every device-shared buffer was ordinary cacheable RAM.**  The code
+   assumed a buffer left `StartDMA`-pinned was "hence cache-inhibited".
+   The SDK contract promises one flush at `StartDMA` time and nothing
+   during the pin; the X5000 kernel decompile confirms the VMArea
+   StartDMA leaf is a lock + page walk + one `CacheClearE`.  Rings, PRP
+   pages, the DSM page, the Identify page and the bounce buffers were
+   therefore coherent only where the bus snoops DMA (X5000, X1000,
+   Pegasos2).  On the non-coherent 44x Sam440/460 the admin CQ poll
+   reads a stale line forever, Identify times out, and `InitNVMe`
+   fails — the Sam460ex "device cannot be opened" report.
+2. **Interrupts were never used for I/O.**  I/O CQs were created with
+   IEN=0, so the controller never asserted INTx for a completion; the
+   ISR only ever ran for other devices on the shared line (baseline on
+   QEMU: 1 claim in ~2,270 I/Os).  The unit task yield-polled at full
+   CPU for the whole life of every I/O.  Two one-line experiment builds
+   on QEMU refuted both halves of the old rationale: TCG delivers an
+   INTx for every completion, and a task that blocks in `Wait()` with
+   I/O in flight neither deadlocks nor loses completions.
+
+**Changes (v1.70)**
+
+- `include/nvme_dma.h`, `src/nvme_dma.c` (new): `struct NVMeDmaBuf` —
+  page-rounded, `AVT_Contiguous` + `AVT_Lock`, single physical run
+  verified, pinned once — and the coherency primitive: an inline `dcbf`
+  loop at 32-byte stride + `sync`.  Two rules everywhere: flush after
+  the CPU writes what the device reads (before the doorbell), flush
+  before the CPU reads what the device wrote.  Applied to every SQE,
+  CQE poll (task and ISR), PRP list, DSM page, Identify page (after the
+  memset too), and the bounce buffer (after copy-in, before copy-out).
+  The direct-DMA path was already correct (per-transfer StartDMA/EndDMA).
+  The allocator flushes the zero-fill BEFORE `StartDMA`: for a buffer the
+  device writes, StartDMA's own cache operation is an invalidate, which
+  would otherwise discard the clearing store's dirty lines and leave
+  stale phase bits in a CQ ring on any real cache.
+- `nvme_mmu.c`: optional cache-inhibited rings via `SetMemoryAttrs`
+  (`make RING_CI=1`, default off), hash-MMU platforms only, gated on a
+  `GetMemoryAttrs` readback, attributes restored on free; every IMMU call
+  now under `SuperState()`/`UserState()` as the autodoc requires.
+  Validated on QEMU Pegasos2 (attrs 0x80 → 0x82, CI=yes on all pages).
+- Interrupts: `NVMe_CreateIOCQ` sets IEN; the ISR also claims admin CQEs
+  and reads queue position from an atomically written `(phase,head)`
+  word; the unit task event loop harvests, drains, rings once, unmasks
+  INTMC, then `Wait()`s — nothing spins.  `NVMe_AdminCmd` records
+  whether vector 0 was unmasked on entry and restores it.
+- `timer.device` (UNIT_MICROHZ) opened per unit task: the polling-mode
+  tick (1 ms while I/O is in flight, nothing when idle) and the deadline
+  for every bounded wait.  Falls back to the old yield-poll only if
+  OpenDevice fails.
+- Timeouts are time-base seconds (`NVME_IO_TIMEOUT_SECS` 30, admin 10,
+  CAP.TO-scaled ready polls capped at 20), never iteration counts.  A
+  timed-out slot is parked as a zombie (CID stays reserved until its CQE
+  arrives), a best-effort Admin Abort is issued, and a 1 s watchdog tick
+  retires stale asynchronous requests.  `NVMe_AdminCmd` skips stale CQEs
+  by CID.
+- `Open.c`: `AddIntServer` moved from resident init to the first Open of
+  a unit on the controller (before the unit task starts; PCI INTx-disable
+  cleared after it is up) so boot never enables a shared interrupt chain
+  before every other driver on it exists — the X1000 candidate.
+- `pci_discovery.c`: `Lock(PCI_LOCK_EXCLUSIVE)` and a
+  `GetCapabilities() & PCI_CAP_BUSMASTER` check per controller;
+  `Unlock` in Expunge and the Init error path.
+- `NVMe_AdminCmd` returns CQE DW0; Set Features Number of Queues is
+  issued after Identify and `DiscoverUnits` caps units at the granted
+  pair count; `NVMe_GetFeature` returns a real value.
+- `AddResetCallback` — CC.SHN normal shutdown per controller on
+  ColdReboot; `DenounceDevice` for announced units in Expunge.
+- `nvme_device.h`: MMIO store is `sync; stwbrx`, load is
+  `lwbrx; twi; isync` (Linux `out_le32`/`in_le32`); the barrier now sits
+  before the doorbell, where the SQE-before-doorbell ordering needs it.
+- Harvest writes the CQ head doorbell once per drain.
+- `struct NVMeUnit` is MEMF_SHARED; the unit task name lives in it (it
+  was a dangling stack pointer — the task showed a garbled name);
+  unit task priority 10.
+- Dead `NVME_CAP_MPSMIN(cap_lo)` macro deleted; always-on Init lines use
+  ASCII dashes.
+- Wire layout of `struct NVMeStats` unchanged (existing `nvme_stats`
+  binaries keep working).
+
+**Validation (QEMU Pegasos2, MCPd image, two controllers / three
+namespaces including a 4 KiB-block one, through the amiga-fleet MCP)**
+
+| Build | test_nvme u0/u1/u2 | stress_nvme | errors | ISR claims / I/Os | mean latency |
+|---|---|---|---|---|---|
+| v1.69 baseline | 26/26 | 14/14 | 0 | 1 / 2,266 | 588 µs |
+| v1.70 debug | 26 / 25 / 25 | 14/14 | 0 | 361 / 348 | 684 µs (serial-bound) |
+| v1.70 debug RING_CI=1 | 26/26 | 14/14 | 0 | 283 / 280 | 776 µs (serial-bound) |
+| v1.70 release | 26 / 25 / 25 | 14/14 | 0 | 350 / 348 | 195 µs |
+| v1.70 release, final (alloc flush-before-pin fix) | 26 / 25 / - | 14/14 | 0 | 314 / 314 | 339 µs |
+
+Unit task shows as `nvme.device unit 0` at priority 10, waiting; no
+alerts; no zombie/timeout/stale-CQE lines in the debug log; the no-NVMe
+boot prints the abort line and continues normally.
+
+**Fleet-wide QEMU pass (later the same day, debug build).**  Every
+QEMU target the amiga-fleet MCP knows was booted from a temporary copy
+of its machine config with an NVMe controller added and the driver
+injected into a copy of its kickstart (`tests/qemu/fleet_launch_nvme.py`;
+temp configs under `~/Temp/AmigaNVMeDevice/fleetcfg/<target>/`).  The
+Sam460ex used the bboot-based `bboot-sam460-upd3` config so the driver
+could go into kickstart.zip rather than onto the disk image.
+
+| Fleet target | Machine / image | Boot + ISR I/O | test_nvme | stress_nvme |
+|---|---|---|---|---|
+| qemu-sam460 (bboot-sam460-upd3) | sam460ex, 460EX | yes, IRQ vector 48, SFS mounted | no MCPd on image | no MCPd on image |
+| qemu-execsg-a1 | amigaone, ExecSG Upd2 | yes, 64-bit BAR fix path, vector 25 | 26/26 | 14/14 |
+| qemu-amigaone | amigaone, base | yes, vector 26 | 26/26 | 14/14 |
+| qemu-java | amigaone, Java image | yes, vector 25 | 26/26 | 14/14 |
+| qemu-pegasos2 (VirtIO GPU) | pegasos2, 2 ctrl / 3 ns | yes, vector 25 | 26/26, 25/25 | 14/14 on the 4 KiB-block unit |
+| qemu-gpulib | pegasos2, gpu.library | yes, vector 25 | 26/26 | 14/14 |
+| qemu-pegasos2-sm501 | pegasos2, MCPd image | (the main validation above) | | |
+
+One fix fell out of it: the Sam460ex kernel bundles expansion.library
+53.x with no separate .kmod, so `OpenLibrary("expansion.library", 54)`
+refused to load the driver there.  The requirement is now 53 (all the
+"pci" interface calls we make are V53 API; virtioscsi.device opens 53
+too) and the refusal prints an always-on line.  On the AmigaOne configs
+the temp copy demotes the read-write VVFAT share to read-only (it cannot
+coexist with `-snapshot`) and swaps the GL VirtIO GPU for the plain one
+(headless boot); neither touches the NVMe path.
+
+**What QEMU cannot show:** the cache-coherency fix itself (QEMU models
+no caches).  The Sam460ex reporter's debug log remains the decisive
+input; the review gives the discriminator.  The AmigaQemuTests harness
+(`run_tests.py`) is currently broken in this environment —
+`qemu-runner/serial_client.py` is missing — so all runs went through
+the hand-launched MCPd machine described in the review, section 8.
+
 ## Session 15 — 2026-06-20 — v1.69
 
 ### First real-hardware feedback (amigans.net thread #10123) + fixes
