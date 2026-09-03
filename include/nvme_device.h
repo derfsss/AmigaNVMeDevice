@@ -224,6 +224,7 @@ struct NVMeController {
     BOOL                     irq_installed;
     ULONG                    irq_vector;
     BOOL                     polling_mode;
+    BOOL                     intx_enabled;  /* PCI INTx-disable cleared (deferred to first Open) */
 
     /* Identify-derived static info (captured in NVMe_IdentifyController).
      * Kept as fixed-length strings so the stats snapshot can copy them

@@ -18,6 +18,7 @@
 #include "unit_task.h"
 #include <exec/errors.h>
 #include <exec/exec.h>
+#include <expansion/pci.h>
 
 struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,
                                ULONG unitNum, ULONG flags)
@@ -55,6 +56,19 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
             DPRINTF(devBase->IExec, "[nvme.device:Open] UnitTask_Start failed for unit %lu\n", unitNum);
             ioreq->io_Error = IOERR_OPENFAIL;
             goto bailout;
+        }
+
+        /* A harvester now exists for this controller, so it is finally
+         * safe to let the function drive INTx.  We deliberately left the
+         * PCI INTx-disable bit SET during resident init (pci_discovery.c)
+         * to avoid an unclaimed level-INTx storm during boot; clear it
+         * now, once per controller. */
+        struct NVMeController *ctrl = unit->ctrl;
+        if (ctrl && ctrl->pciDevice && !ctrl->intx_enabled) {
+            UWORD cmd = ctrl->pciDevice->ReadConfigWord(PCI_COMMAND);
+            cmd &= (UWORD)~PCI_COMMAND_INT_DISABLE;
+            ctrl->pciDevice->WriteConfigWord(PCI_COMMAND, cmd);
+            ctrl->intx_enabled = TRUE;
         }
     }
 

@@ -30,11 +30,16 @@
 
 /* Per-CAP.TO ready budget: TO is in 500 ms units; at ~1 µs per MMIO
  * poll, one TO unit needs ~500k iterations.  Double it for margin,
- * but clamp the total: TO can legally be 0xFF (127.5 s), and a bridge
- * that feeds us garbage CAP bits could otherwise stall the whole boot
- * for minutes inside this loop.  ~60 s is already far beyond any
- * consumer drive's worst case. */
-#define NVME_READY_POLL_CAP   60000000UL
+ * but clamp the total.  The nominal "~1 µs/iter" is optimistic on real
+ * PPC silicon — a guarded, cache-inhibited MMIO read across a PCIe
+ * bridge can take several µs — so the wall-clock can be a multiple of
+ * the iteration estimate.  A controller that genuinely never readies
+ * (wrong-doorbell or dead device) would otherwise look like a minute-
+ * plus boot hang.  ~20 s nominal still covers every real consumer
+ * drive's declared CAP.TO while bounding that pathology; CFS detection
+ * (both ready polls + the admin poll) aborts a *fatal* controller far
+ * sooner. */
+#define NVME_READY_POLL_CAP   20000000UL
 
 static ULONG ready_poll_budget(ULONG cap_lo)
 {
@@ -66,7 +71,7 @@ BOOL InitNVMe(struct NVMeController *ctrl)
     ULONG cap_hi = NVME_R32(base, NULL, NVME_REG_CAP_HI);
 
     ctrl->cap_mqes  = NVME_CAP_MQES(cap_lo) + 1;
-    ctrl->cap_dstrd = NVME_CAP_DSTRD(cap_lo);
+    ctrl->cap_dstrd = NVME_CAP_DSTRD_HI(cap_hi);   /* CAP[35:32], NOT CAP_LO */
 
     ULONG mpsmin = NVME_CAP_MPSMIN_HI(cap_hi);
     ctrl->page_size = 4096u << mpsmin;
@@ -91,13 +96,21 @@ BOOL InitNVMe(struct NVMeController *ctrl)
          ctrl->ctrl_idx, ctrl->cap_mqes, ctrl->cap_dstrd, mpsmin,
          ctrl->page_size, ctrl->io_queue_depth, NVME_CAP_TO(cap_lo));
 
-    /* 2. Disable controller, wait CSTS.RDY=0. */
+    /* 2. Disable controller, wait CSTS.RDY=0; abort on CFS so a wedged
+     *    controller fails fast instead of stalling the whole boot
+     *    (symmetric with the enable poll in step 5). */
     ULONG cc = NVME_R32(base, NULL, NVME_REG_CC);
     if (cc & NVME_CC_EN) {
         NVME_W32(base, NULL, NVME_REG_CC, cc & ~NVME_CC_EN);
         ULONG i;
         for (i = 0; i < ready_iters; i++) {
-            if (!(NVME_R32(base, NULL, NVME_REG_CSTS) & NVME_CSTS_RDY))
+            ULONG csts = NVME_R32(base, NULL, NVME_REG_CSTS);
+            if (csts & NVME_CSTS_CFS) {
+                DLOG(IExec, "[nvme.device:init] ctrl %lu: CSTS.CFS during disable\n",
+                     ctrl->ctrl_idx);
+                goto err;
+            }
+            if (!(csts & NVME_CSTS_RDY))
                 break;
         }
         if (i == ready_iters) {

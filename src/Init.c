@@ -73,8 +73,16 @@ struct Library *_manager_Init(struct Library *library, BPTR seglist, struct Inte
     have_ipci = TRUE;
 
     /* (2) Enumerate every NVMe controller on the PCI bus. */
-    if (!DiscoverNVMe(devBase))
+    if (!DiscoverNVMe(devBase)) {
+        /* Always-on (like the banner) so real-hardware users get a reason
+         * without a debug build: either no NVMe controller is present, or
+         * its BAR0 MMIO is not reachable (the bridge/SoC did not map a
+         * CPU-visible, forwarded register window — see NVMe_MMIOProbe). */
+        iexec->DebugPrintF("[%s] no usable NVMe controller (none present, or"
+                           " BAR0 MMIO not reachable) — driver not installed\n",
+                           DEVNAME);
         goto err;
+    }
     have_discovery = TRUE;
 
     /* (3) utility.library. */
@@ -125,6 +133,8 @@ struct Library *_manager_Init(struct Library *library, BPTR seglist, struct Inte
     }
 
     if (ctrls_up == 0 || devBase->num_global_units == 0) {
+        iexec->DebugPrintF("[%s] NVMe controller found but no usable"
+                           " namespaces — driver not installed\n", DEVNAME);
         DLOG(iexec, "[nvme.device:Init] No usable controllers/units —"
                     " aborting load\n");
         /* Walk back through whatever was set up. */

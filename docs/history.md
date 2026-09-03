@@ -1,5 +1,98 @@
 # nvme.device — Changelog
 
+## Session 15 — 2026-06-20 — v1.69
+
+### First real-hardware feedback (amigans.net thread #10123) + fixes
+
+The v1.68 beta announcement drew the project's first real-hardware
+testing (until now it was QEMU-only).  Five reports, evaluated against
+the source with a multi-agent review pass:
+
+- **X5020 (Gregor) — positive:** `nvme_stats` reads the full Identify
+  data of a third-party **ADATA SX8200PNP** (512 B LBA, 477 GiB).  First
+  proof the v1.67 class-code discovery + CAP-aware init work on real
+  silicon (and on the X5000's Book-E e5500 / software-TLB BAR path).
+- **X5020 + X1000 (Gregor/TSK) — boot hang** when the driver is resident
+  in Kickstart.  TSK's X1000 hang lands right after RadeonHD init and
+  also happened with another dev's NVMe driver.
+- **Sam460ex (turbo41) — "device cannot be opened"** after manual copy.
+- **GPT/NTFS no auto-mount (Gregor/LiveForIt/balaton):** OS-scanner
+  limitation — `mounter.library.kmod` parses RDB/MBR, not GPT; NTFS has
+  no Amiga handler.  Works-as-intended for the driver (it announces a
+  raw block device, `unit_discovery.c`).
+- **Installer self-closes after the destination pick** (Gregor; turbo41
+  "same").
+
+Hardware note corrected: the **Sam460ex is an AMCC PPC460EX SoC with
+integrated PCIe (Book-E 44x, software TLB, UIC) — no northbridge**, and
+is *not* analogous to the AmigaOne XE's discrete Articia S.  Cross-checked
+against the reverse-engineered ExecSG kernels in `../Rust_Qemu_ExecSG`
+(`docs/baseline-upd2/notes/firmware-hardware.md`, `mmu-detailed.md`):
+`SetMemoryAttrs` flips PTE/TLB cache bits on an *existing* mapping (it
+does not establish one), and the X1000 alone runs a two-level OpenPIC +
+SB600 i8259 interrupt cascade.
+
+Changes landed this session:
+
+1. **`include/nvme.h` + `nvme_init.c` — CAP.DSTRD decode bug.**
+   `NVME_CAP_DSTRD(cap_lo)` read CAP_LO[23:20] (reserved, always 0).
+   DSTRD is CAP[35:32] = CAP_HI[3:0].  On QEMU and every DSTRD==0
+   controller this was right by accident; on real silicon reporting a
+   non-zero stride it misplaced **every** admin/I-O SQ+CQ doorbell
+   (`nvme_admin.c:80,102`, `nvme_io.c:133,727`).  Replaced with
+   `NVME_CAP_DSTRD_HI(cap_hi)`; the sole source site `nvme_init.c:69`
+   now reads from `cap_hi`.  Latent (most consumer SSDs use DSTRD=0) but
+   a correctness landmine — fixed.
+
+2. **`nvme_init.c` — boot-hang hardening.**
+   - Controller-*disable* poll (step 2) gained a `CSTS.CFS` bail,
+     symmetric with the enable poll (step 5) and the admin poll
+     (`nvme_admin.c:105`).  A controller that wedges on disable now fails
+     fast instead of spinning the full budget.
+   - `NVME_READY_POLL_CAP` 60 s → 20 s.  The "~1 µs/iter" estimate is
+     optimistic on real guarded-MMIO-over-PCIe, so 60 M iters could be
+     minutes of wall-clock — i.e. a boot that *looks* hung.  20 s still
+     covers every real drive's declared CAP.TO; CFS catches fatal cases
+     far sooner.  (The driver always aborted the controller cleanly on
+     timeout and booted; this just bounds the perceived stall.)
+
+3. **`pci_discovery.c` + `Open.c` + `nvme_device.h` — defer PCI INTx-
+   disable clear to first Open.**  Discovery now leaves
+   `PCI_COMMAND_INT_DISABLE` **set**; `_manager_Open()` clears it once
+   per controller (new `ctrl->intx_enabled`) after the unit task/harvester
+   is up.  Our I/O CQs are IEN=0 and admin is polled, so the device never
+   needs its own INTx — but during the resident phase a stray
+   level-triggered INTx with no harvester to ack it is the classic
+   unclaimed-INTx storm, especially dangerous on the X1000's
+   OpenPIC+SB600 cascade (shared with the GPU).  Suspected contributor to
+   the TSK/X1000 hang.
+
+4. **`Init.c` — release-build abort reasons.**  Two always-on
+   `DebugPrintF` lines (like the banner) on the abort paths: "no usable
+   NVMe controller (none present, or BAR0 MMIO not reachable)" and "NVMe
+   controller found but no usable namespaces".  Release builds compile
+   all `DLOG` away, so real-hardware reporters (e.g. turbo41) previously
+   had no reason for a failed open without a debug build.
+
+5. **`installer/install.py` (+ fixture note) — wizard hotfix.**  The
+   destination-page exit handler's unguarded
+   `GetUIAttr(..., GUI_SELECTED)` on the radio gadget is the prime
+   suspect for the wizard closing after the destination pick without
+   copying (X5020); it was QEMU-validated but never run on the real
+   Installation Utility.  Wrapped that handler and the install-page entry
+   handler in `try/except` (default to the standard DEVS: install on any
+   failure).  This is a manual patch to the generated `install.py`; the
+   fixture docstring records that the same guards must be folded into
+   `installergen`'s `destination_choice` / install-entry presets (the
+   generator is not in this checkout) before the next `emit`.
+
+**Still open (need serial debug-build logs from the reporters):** the
+X1000 boot hang (root cause not pinnable from code alone — long-poll vs
+shared-INTx vs enumeration) and the Sam460ex open failure (Init aborting
+at discovery/MMIO-probe vs a 460EX BAR-mapping issue).  The DSTRD fix and
+the INTx deferral are plausible-but-unconfirmed contributors until a log
+arrives.
+
 ## Session 14 — 2026-06-11 — v1.68
 
 ### Full code review + documentation standardisation

@@ -48,13 +48,21 @@
 /* CAP register field extraction (from CAP_LO / CAP_HI)               */
 /* ------------------------------------------------------------------ */
 
-/* CAP_LO */
+/* CAP_LO  (CAP[31:0]) */
 #define NVME_CAP_MQES(cap_lo)   ((cap_lo) & 0xFFFF)           /* max queue entries - 1 */
-#define NVME_CAP_DSTRD(cap_lo)  (((cap_lo) >> 20) & 0xF)      /* doorbell stride */
 #define NVME_CAP_TO(cap_lo)     (((cap_lo) >> 24) & 0xFF)     /* worst-case ready timeout, 500 ms units */
-#define NVME_CAP_MPSMIN(cap_lo) (((cap_lo) >> 21) & 0xF)      /* NOTE: in CAP_HI bits [7:4] */
+/* NOTE: DSTRD and MPSMIN are NOT in CAP_LO — both live in CAP_HI (use
+ * the *_HI macros).  DSTRD = CAP[35:32] = CAP_HI[3:0]; MPSMIN =
+ * CAP[51:48] = CAP_HI[19:16].  A prior revision decoded DSTRD from
+ * CAP_LO[23:20] (reserved bits, read as 0): correct only by accident on
+ * DSTRD==0 controllers (incl. QEMU), silently wrong on real silicon
+ * reporting a non-zero stride, which misplaces every SQ/CQ doorbell.
+ * The CAP_LO MPSMIN macro below is likewise wrong and unused — kept
+ * only so external callers don't fail to compile; do not use it. */
+#define NVME_CAP_MPSMIN(cap_lo) (((cap_lo) >> 21) & 0xF)      /* WRONG/UNUSED — see note; real value via NVME_CAP_MPSMIN_HI */
 
-/* CAP_HI */
+/* CAP_HI  (CAP[63:32]) */
+#define NVME_CAP_DSTRD_HI(cap_hi)  ((cap_hi) & 0xF)           /* CAP_HI[3:0]   doorbell stride exponent */
 #define NVME_CAP_MPSMIN_HI(cap_hi) (((cap_hi) >> 16) & 0xF)   /* min host page size (log2 - 12) */
 #define NVME_CAP_MPSMAX_HI(cap_hi) (((cap_hi) >> 20) & 0xF)   /* max host page size (log2 - 12) */
 

@@ -1,7 +1,12 @@
 #
 # NVMe Device Driver Install install.py
-# $VER: NVMe Device Driver Install 1.68 (11.06.2026)
-# Auto-generated -- do not edit; regenerate from the fixture module.
+# $VER: NVMe Device Driver Install 1.69 (20.06.2026)
+# Auto-generated from the fixture module -- BUT carries a manual hotfix:
+# the destination-page and install-page handlers are wrapped in try/except
+# so a real-installer GetUIAttr/AddPackage failure can no longer close the
+# wizard without copying (reported on X5020).  Re-fold these guards into
+# installergen's destination_choice / install-entry presets before the
+# next regenerate, or this patch will be lost.
 #
 
 from installer import *
@@ -82,7 +87,15 @@ destChoicePage = NewPage(GUI)
 def destChoiceExitHandler(page_nr, direction):
     global installKickstart
     global DestRadioID
-    installKickstart = GetUIAttr(page_nr, DestRadioID, GUI_SELECTED)
+    # Never let a UI query abort the page transition.  On some real
+    # Installation Utility versions GetUIAttr on a radio gadget can raise,
+    # which closes the wizard right after the destination pick without
+    # copying anything (reported on X5020).  Default to the standard
+    # DEVS: install on any failure.
+    try:
+        installKickstart = GetUIAttr(page_nr, DestRadioID, GUI_SELECTED)
+    except:
+        installKickstart = 0
     return True
 SetObject(destChoicePage, "exithandler", destChoiceExitHandler)
 
@@ -105,14 +118,24 @@ installPage = NewPage(INSTALL)
 def installEntryHandler(page):
     global installKickstart
 
-    if installKickstart:
-        driverPackage = AddPackage(FILEPACKAGE,
-            name="NVMe device driver (Kickstart module)",
-            files=["content/nvme.device"],
-            alternatepath="SYS:Kickstart"
-            )
-    else:
-        driverPackage = AddPackage(FILEPACKAGE,
+    # Guard the whole body: a handler exception here would otherwise abort
+    # the install page and leave the driver uncopied.  On any failure fall
+    # back to a plain DEVS: package so the driver is always installed.
+    try:
+        if installKickstart:
+            driverPackage = AddPackage(FILEPACKAGE,
+                name="NVMe device driver (Kickstart module)",
+                files=["content/nvme.device"],
+                alternatepath="SYS:Kickstart"
+                )
+        else:
+            driverPackage = AddPackage(FILEPACKAGE,
+                name="NVMe device driver",
+                files=["content/nvme.device"],
+                alternatepath="DEVS:"
+                )
+    except:
+        AddPackage(FILEPACKAGE,
             name="NVMe device driver",
             files=["content/nvme.device"],
             alternatepath="DEVS:"

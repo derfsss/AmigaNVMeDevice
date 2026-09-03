@@ -73,13 +73,20 @@ BOOL DiscoverNVMe(struct NVMeBase *devBase)
         UWORD vid = dev->ReadConfigWord(PCI_VENDOR_ID);
         UWORD did = dev->ReadConfigWord(PCI_DEVICE_ID);
 
-        /* Enable PCI Memory + Bus Master, and clear the PCI 2.3 INTx
-         * disable bit — some firmwares leave it set, which would make
-         * MapInterrupt-based INTx delivery silently dead and force the
-         * driver into polling mode for no reason. */
+        /* Enable PCI Memory + Bus Master.  Keep the PCI 2.3 INTx-disable
+         * bit SET for now: during the resident/boot phase our function
+         * must not be able to drive a level-triggered INTx that no
+         * harvester yet exists to service.  On a shared line — notably
+         * the X1000's OpenPIC + SB600 i8259 cascade, which also carries
+         * the RadeonHD GPU — an unclaimed level INTx makes exec re-enter
+         * the interrupt chain forever and hard-freezes the boot.  Our
+         * I/O CQs use IEN=0 and admin is polled, so the device never
+         * needs to assert its own INTx; the disable bit is cleared
+         * lazily in _manager_Open() once a unit task is up to drain
+         * completions (per-controller, see intx_enabled). */
         UWORD cmd = dev->ReadConfigWord(PCI_COMMAND);
         cmd |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
-        cmd &= (UWORD)~PCI_COMMAND_INT_DISABLE;
+        cmd |= PCI_COMMAND_INT_DISABLE;
         dev->WriteConfigWord(PCI_COMMAND, cmd);
 
         /* AmigaOne PCI probe bug — same workaround virtioscsi.device

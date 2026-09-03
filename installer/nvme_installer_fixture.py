@@ -39,6 +39,15 @@ IMPORTANT: the installer must be launched with the drawer as the
 current directory (double-clicking the install.py icon does this; from
 a shell, CD into the drawer first) -- the package uses drawer-relative
 content/ paths, exactly like the OS's own update installers.
+
+HOTFIX (v1.69, not yet in installergen): on a real X5020 the emitted
+wizard closed itself right after the destination pick without copying
+(amigans.net thread #10123).  The likely cause is an unguarded
+GetUIAttr on the radio gadget in the destination_choice preset's exit
+handler.  The committed install.py now wraps that handler -- and the
+install-page entry handler -- in try/except as a stopgap.  Fold the
+same guards into installergen's destination_choice / install-entry
+presets so the next `emit` keeps them.
 """
 
 from installergen import (
@@ -190,8 +199,8 @@ reboot_action = PostInstallAction(
 project = Project(
     name="NVMe Device Driver Install",
     short_name="NVMe",
-    version="1.68",
-    date="11.06.2026",
+    version="1.69",
+    date="20.06.2026",
     locale_strings=locale,
     preamble=dest_preamble,
     helpers=[update_kicklayout],
