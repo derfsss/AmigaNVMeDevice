@@ -14,8 +14,8 @@
  *          same controller
  *   dead   (debug driver only) break the controller until the driver gives
  *          up; transfers must then fail at once.  Reboot afterwards.
- *   admin  switch the write cache off and on 200 times; run it beside
- *          stress_nvme on another unit of the same controller
+ *   admin  switch the write cache off and on 200 times, each time with
+ *          reads pending on the next unit (same controller)
  *
  * WRITES to the unit: 32-33 MiB, and when the namespace is large enough
  * the same offset above 4 GiB and 2 MiB either side of 4 GiB.
@@ -363,8 +363,30 @@ static void test_dead(UBYTE *buf, ULONG bs)
            "Given up: read=%ld write=%ld flush=%ld, in %ld/50 s", r, w, u, t);
 }
 
-static void test_admin(void)
+#define LOAD_N    8
+#define LOAD_LEN  (1024u * 1024u)
+
+static void test_admin(ULONG unit)
 {
+    struct IOStdReq *second = (struct IOStdReq *)IExec->AllocSysObjectTags(
+        ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct IOStdReq),
+        ASOIOR_ReplyPort, master->io_Message.mn_ReplyPort, TAG_DONE);
+    struct IOStdReq *req[LOAD_N];
+    UBYTE *mem = IExec->AllocVecTags(LOAD_N * LOAD_LEN, AVT_Type, MEMF_SHARED,
+                                     AVT_Alignment, 4096, TAG_DONE);
+    ULONG loaded = 0, io_errors = 0;
+    if (!second || !mem ||
+        IExec->OpenDevice("nvme.device", unit + 1, (struct IORequest *)second, 0) != 0) {
+        report(FALSE, "Setup for the admin test");
+        return;
+    }
+    for (int i = 0; i < LOAD_N; i++) {
+        req[i] = (struct IOStdReq *)IExec->AllocSysObjectTags(ASOT_IOREQUEST,
+            ASOIOR_Size, sizeof(struct IOStdReq),
+            ASOIOR_ReplyPort, master->io_Message.mn_ReplyPort,
+            ASOIOR_Duplicate, second, TAG_DONE);
+        if (!req[i]) { report(FALSE, "Requests for the admin test"); return; }
+    }
     UBYTE cdb[6] = { 0x15, 0x10, 0, 0, 24, 0 };   /* MODE SELECT(6) */
     UBYTE data[24];
     struct SCSICmd sc;
@@ -379,10 +401,28 @@ static void test_admin(void)
         sc.scsi_CmdLength = sizeof(cdb);
         sc.scsi_Data      = (UWORD *)data;
         sc.scsi_Length    = sizeof(data);
+        for (int k = 0; k < LOAD_N; k++) {
+            req[k]->io_Command = CMD_READ;
+            req[k]->io_Data    = mem + k * LOAD_LEN;
+            req[k]->io_Length  = LOAD_LEN;
+            req[k]->io_Offset  = LOW_OFF + k * LOAD_LEN;
+            IExec->SendIO((struct IORequest *)req[k]);
+        }
         if (rw(HD_SCSICMD, &sc, sizeof(sc), 0) != 0) errors++;
+        /* Still pending after the command, so pending all through it. */
+        if (!IExec->CheckIO((struct IORequest *)req[LOAD_N - 1])) loaded++;
+        for (int k = 0; k < LOAD_N; k++)
+            if (IExec->WaitIO((struct IORequest *)req[k]) != 0) io_errors++;
     }
-    report(errors == 0, "200 Set Features commands (errors=%ld) in %ld/50 s",
-           errors, now_ticks() - t0);
+    report(errors == 0 && io_errors == 0 && loaded > 0,
+           "200 Set Features commands, %lu with reads pending throughout"
+           " (errors=%ld, read errors=%lu) in %ld/50 s",
+           loaded, errors, io_errors, now_ticks() - t0);
+    for (int k = 0; k < LOAD_N; k++)
+        IExec->FreeSysObject(ASOT_IOREQUEST, req[k]);
+    IExec->CloseDevice((struct IORequest *)second);
+    IExec->FreeSysObject(ASOT_IOREQUEST, second);
+    IExec->FreeVec(mem);
 }
 
 int main(int argc, char *argv[])
@@ -420,7 +460,7 @@ int main(int argc, char *argv[])
     } else if (strcmp(mode, "dead") == 0) {
         test_dead(buf, bs);
     } else if (strcmp(mode, "admin") == 0) {
-        test_admin();
+        test_admin(unit);
     } else {
         test_format64(buf, bs, total);
         test_range(buf, bs, total);

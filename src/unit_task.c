@@ -32,6 +32,7 @@
  */
 
 #include "unit_task.h"
+#include "nvme_irq.h"
 #include "nvme_io.h"
 #include "nvme_device.h"
 #include "nvme_cmds.h"
@@ -795,8 +796,7 @@ static void unit_task_entry(void)
 
         /* Unmask before sleeping (never after: an interrupt raised while
          * we were masked would otherwise have nobody to wake). */
-        if (ctrl->irq_installed)
-            nvme_w32(ctrl->iobase + NVME_REG_INTMC, 1);
+        NVMe_UnmaskVector(ctrl);
 
         ULONG signals = NVMeIO_Sleep(devBase, unit, extra_mask, tick);
 

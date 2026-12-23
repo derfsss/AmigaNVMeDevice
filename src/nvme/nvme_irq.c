@@ -9,13 +9,14 @@
  * Runs in interrupt context: no allocations, no DebugPrintF, no locks.
  * Claim criterion: any I/O CQ of THIS controller, or its admin CQ, has
  * a CQE whose phase bit matches the expected value.  The admin CQ is
- * checked too: admin commands are polled with vector 0 masked, but the
- * mask is restored afterwards and a shared level line must never be
- * left with an NVMe completion nobody claims (that is the storm that
- * froze Pegasos2 in history.md Session 8).
+ * checked too: admin commands are polled, and their completion raises the
+ * line like any other.  A shared level line must never be left with an NVMe
+ * completion nobody claims (the storm that froze Pegasos2 in history.md
+ * Session 8).  Nor may we claim it while masked: see nvme_irq.h.
  *
  * On claim: mask INTMS (this controller only) so the IRQ line can
- * de-assert while the task drains; signal each unit task whose CQ has an entry; return 1.
+ * de-assert while the task drains; signal each
+ * unit task whose CQ has an entry; return 1.
  * The unit task unmasks INTMC after harvesting, before it sleeps.
  *
  * The CQE peek flushes the line first (nvme_dma.h rule 2); on a
@@ -70,16 +71,36 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
                               struct ExecBase *exec, APTR data)
 {
     struct NVMeController *ctrl = (struct NVMeController *)data;
+    struct ExecIFace *IExec =
+        (struct ExecIFace *)((struct ExecBase *)*((ULONG *)4))->MainInterface;
     (void)ctx; (void)exec;
 
     nvme_isr_count++;
 
+    /* Masked, so the line is somebody else's.  Claiming it because one of
+     * our CQEs is waiting for its task would end the server chain before
+     * the device that asserts it is served, over and over.  But ask the
+     * register: a controller reset clears it (NVMe 1.4, 3.1.3), and one
+     * that failed may do that by itself.  All ones, from a controller that
+     * is gone, reads as masked. */
+    if (ctrl->irq_masked) {
+        if (nvme_r32(ctrl->iobase + NVME_REG_INTMS) & 1) {
+            nvme_isr_not_ours++;
+            return 0;
+        }
+        nvme_isr_claimed++;
+        nvme_w32(ctrl->iobase + NVME_REG_INTMS, 1);
+        for (ULONG i = 0; i < ctrl->num_units; i++) {
+            struct NVMeUnit *unit = ctrl->units[i];
+            if (unit && unit->io_wait_task)
+                IExec->Signal(unit->io_wait_task, unit->io_signal_mask);
+        }
+        return 1;
+    }
+
     /* Which of this controller's CQs have something?  A unit is woken only
      * for its own completions; each woken task harvests and unmasks. */
     BOOL ours = FALSE;
-    struct ExecIFace *IExec =
-        (struct ExecIFace *)((struct ExecBase *)*((ULONG *)4))->MainInterface;
-
     /* An admin completion normally wakes nobody: whoever issued the command
      * is polling for it and unmasks the vector when done.  After an admin
      * timeout there is no such poller, so a unit task must drain it. */
@@ -108,8 +129,54 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
     /* Mask THIS controller's INTx vector.  Other NVMe controllers on the
      * shared line continue to assert independently. */
     nvme_w32(ctrl->iobase + NVME_REG_INTMS, 1);
+    ctrl->irq_masked = TRUE;
 
     return 1;
+}
+
+BOOL NVMe_HoldVector(struct NVMeController *ctrl, BOOL force)
+{
+    struct ExecIFace *IExec = ctrl->dev_base->IExec;
+    BOOL ok;
+
+    IExec->Forbid();
+    ok = !ctrl->irq_installed || ctrl->irq_masked || force;
+    if (ok)
+        ctrl->irq_holds++;
+    IExec->Permit();
+    return ok;
+}
+
+/* Under Forbid.  The flag first: the interrupt may come with the write. */
+static void unmask_now(struct NVMeController *ctrl)
+{
+    ctrl->irq_unmask_due = FALSE;
+    ctrl->irq_masked     = FALSE;
+    nvme_w32(ctrl->iobase + NVME_REG_INTMC, 1);
+}
+
+void NVMe_DropVector(struct NVMeController *ctrl)
+{
+    struct ExecIFace *IExec = ctrl->dev_base->IExec;
+
+    IExec->Forbid();
+    if (--ctrl->irq_holds == 0 && ctrl->irq_unmask_due)
+        unmask_now(ctrl);
+    IExec->Permit();
+}
+
+void NVMe_UnmaskVector(struct NVMeController *ctrl)
+{
+    struct ExecIFace *IExec = ctrl->dev_base->IExec;
+
+    if (!ctrl->irq_installed)
+        return;
+    IExec->Forbid();
+    if (ctrl->irq_holds > 0)
+        ctrl->irq_unmask_due = TRUE;
+    else if (ctrl->irq_masked)
+        unmask_now(ctrl);
+    IExec->Permit();
 }
 
 BOOL InstallNVMeInterrupt(struct NVMeController *ctrl)

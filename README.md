@@ -294,7 +294,8 @@ Recent milestones:
 - **1.71** — formatting above 4 GiB no longer overwrites data 4 GiB lower;
   hung commands are aborted and the controller reset and recovered; any
   number of `TD_ADDCHANGEINT` clients; unit tasks stay running; 68k jump
-  table; stricter transfer and SCSI checks; new `regress_nvme` test
+  table; no more interrupt starvation of devices sharing the line;
+  stricter transfer and SCSI checks; new `regress_nvme` test
 - **1.70** — full code review against the SDK autodocs and the ExecSG
   kernel: device-shared memory kept coherent by explicit cache
   maintenance (the old "pinned means cache-inhibited" assumption was

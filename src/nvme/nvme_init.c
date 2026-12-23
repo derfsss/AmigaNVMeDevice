@@ -141,6 +141,7 @@ static BOOL start_controller(struct NVMeController *ctrl)
     /* Mask every interrupt vector.  Vector 0 (the only one INTx has) is
      * unmasked by a unit task once it is able to harvest. */
     NVME_W32(base, NULL, NVME_REG_INTMS, 0xFFFFFFFF);
+    ctrl->irq_masked       = TRUE;
     ctrl->admin_cq_isr_pos = (1u << 16) | 0u;
     return TRUE;
 }
@@ -161,6 +162,7 @@ void NVMe_ResetController(struct NVMeController *ctrl, ULONG seen_epoch,
 
     ctrl->admin_cq_isr_pos = NVME_ISR_POS_NONE;
     nvme_w32(ctrl->iobase + NVME_REG_INTMS, 0xFFFFFFFF);
+    ctrl->irq_masked = TRUE;
 
     /* From here on nothing the old queues referenced is written again. */
     BOOL ok = NVMe_StopDMA(ctrl);

@@ -35,4 +35,28 @@ BOOL InstallNVMeInterrupt(struct NVMeController *ctrl);
 /* Reverse of Install.  Idempotent. */
 void RemoveNVMeInterrupt(struct NVMeController *ctrl);
 
+/*
+ * Who may touch vector 0.
+ *
+ * A PCI line that rises and falls again before the CPU has acknowledged it
+ * is a spurious interrupt.  On an i8259 pair the kernel (54.57, Pegasos2)
+ * then leaves the cascade in service and every device behind it goes
+ * silent.  So nothing outside the ISR may lower the line:
+ *
+ *   - only the ISR masks the vector (and a controller reset);
+ *   - a CQ head doorbell is rung only while it is masked, by a task that
+ *     holds it, so that no other task unmasks it meanwhile;
+ *   - a CQE seen while the vector is unmasked is left for the ISR.
+ *
+ * Without an interrupt server a hold always succeeds.
+ */
+
+/* FALSE: not masked, the ISR has yet to come.  `force` holds regardless;
+ * for a caller that has waited and got no interrupt. */
+BOOL NVMe_HoldVector(struct NVMeController *ctrl, BOOL force);
+void NVMe_DropVector(struct NVMeController *ctrl);
+
+/* Before sleeping.  Takes effect once nobody holds the vector. */
+void NVMe_UnmaskVector(struct NVMeController *ctrl);
+
 #endif /* NVME_IRQ_H */

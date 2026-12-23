@@ -28,6 +28,7 @@
 #include "nvme_io.h"
 #include "nvme_admin.h"
 #include "nvme_init.h"
+#include "nvme_irq.h"
 #include "nvme_device.h"
 #include "nvme_status.h"
 #include <exec/exec.h>
@@ -590,6 +591,7 @@ ULONG NVMeIO_Sleep(struct NVMeBase *devBase, struct NVMeUnit *unit,
         while (IExec->GetMsg(unit->timer_port) != NULL)
             ;
         unit->timer_pending = FALSE;
+        unit->tick_harvest  = TRUE;
     }
     return sig;
 }
@@ -615,8 +617,7 @@ void NVMeIO_WaitUntil(struct NVMeBase *devBase, struct NVMeUnit *unit,
         /* Unmask before sleeping so a completion can wake us; the ISR
          * re-masks when it claims.  In polling mode the timer tick does
          * the waking; in IRQ mode the tick only drives the watchdog. */
-        if (ctrl->irq_installed)
-            nvme_w32(ctrl->iobase + NVME_REG_INTMC, 1);
+        NVMe_UnmaskVector(ctrl);
         NVMeIO_Sleep(devBase, unit, 0,
                      ctrl->irq_installed ? NVME_WATCHDOG_TICK_US : NVME_POLL_TICK_US);
     }
@@ -791,6 +792,13 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
     if (!queues_live(unit))
         return;   /* NVMeIO_Watchdog fails what was in flight */
 
+    /* Not masked: the ISR will come for whatever is there.  After a timer
+     * tick, look anyway, in case interrupts do not work. */
+    BOOL force = unit->tick_harvest;
+    unit->tick_harvest = FALSE;
+    if (!NVMe_HoldVector(ctrl, force))
+        return;
+
     while (1) {
         ULONG  off   = (ULONG)unit->io_cq_head * NVME_CQE_SIZE;
         UBYTE *entry = cq_base + off;
@@ -879,6 +887,7 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
      * level-triggered line that nobody claims is an interrupt storm. */
     if (head_moved)
         unit->io_cq_isr_pos = ((ULONG)unit->io_cq_phase << 16) | unit->io_cq_head;
+    NVMe_DropVector(ctrl);
 
     if (harvested > 0) {
         DPRINTF(IExec, "[nvme.device:io] Harvest: reaped %lu CQEs (ISR: total=%lu claimed=%lu not_ours=%lu)\n",

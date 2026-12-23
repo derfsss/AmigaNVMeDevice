@@ -19,6 +19,25 @@ failed 7 of its first 12 checks.
   requests are now a list, and `AbortIO` finds them.
 - Sense data was written although `SCSIF_AUTOSENSE` was not set.
 
+**Interrupt handling on a shared line** (`regress_nvme <unit> admin`)
+
+Admin commands (SMART, write cache) beside I/O on the same controller
+nearly locked up the AmigaOne guest on v1.70.  Two causes:
+
+- While the vector was masked and a completion waited for its task, the ISR
+  claimed every interrupt on the line, so the device that raised it was
+  never served.  A masked controller now claims nothing, after checking
+  INTMS itself, because a controller reset clears that register.
+- A task could lower the line (mask, or ring a CQ doorbell) before the CPU
+  had acknowledged it.  That is a spurious interrupt, and on Pegasos2 the
+  i8259 cascade then stayed in service: every device behind it went silent.
+  Seen with an early v1.71 build, in QEMU's `info pic`.  Now only the ISR
+  masks, and doorbells are rung only while masked.  Rules in
+  `include/nvme_irq.h`.
+
+The X1000 also has an i8259 cascade.  Whether this is its boot hang is
+unknown.
+
 **Found by reading, not reproduced on v1.70**
 
 - *Timeouts.*  A command that never completed kept its slot for ever while
@@ -34,8 +53,8 @@ failed 7 of its first 12 checks.
 - *Boot layout.*  68k jump table, writable Resident and tables, and
   `io_Unit` starts with a valid message port, all as in virtio-scsi.
 - *Interrupts.*  The published CQ position moved ahead of the doorbell, so
-  the ISR could miss its own interrupt; admin completions woke unit tasks
-  for nothing; INTx was enabled even with no interrupt server.
+  the ISR could miss its own interrupt; INTx was enabled even with no
+  interrupt server.
 - *Transfers.*  Buffers that are not 4-byte aligned were given to the
   controller, which PRPs do not allow; they are bounced now.  Range and
   alignment are checked for the whole request before anything is written.
@@ -49,11 +68,15 @@ failed 7 of its first 12 checks.
 
 | Machine | Driver | Result |
 |---|---|---|
-| Pegasos2 | debug | test/stress/regress pass on all units; `reset`, `lost`, `burst`, `dead`, `admin` pass |
-| Pegasos2 | release | regress (unit 0), test (unit 1), stress (unit 2) pass |
+| Pegasos2 | debug | test, stress, regress on all units; `admin`, `reset`, `burst`, also with load on the other controller |
+| AmigaOne | debug | test, stress, regress on all units; `admin`, `reset`, `burst`, `lost`, `dead` |
+| Pegasos2 | release | test, stress, regress, `admin` |
 | Pegasos2, no NVMe device | debug | Init aborts, system boots |
-| AmigaOne | debug | regress and test (unit 0), stress (units 1, 2), `burst`, `lost` pass |
 | Sam460ex (bboot) | debug | units found, IRQ-driven reads work; no MCPd on the image, so no test programs |
+
+QEMU's controller reset does not clear its own pending-interrupt state
+(`irq_status`, `cq_pending` in `hw/nvme/ctrl.c`), so a reset that meets an
+unread completion may leave the line asserted there.
 
 The Sam460ex image raises alert 00088035 from `hid.usbfd` during boot; it
 does the same with v1.70.

@@ -138,6 +138,7 @@ struct NVMeUnit {
     struct TimeRequest *timer_req;
     ULONG               timer_mask;
     BOOL                timer_pending;
+    BOOL             tick_harvest;    /* harvest although the ISR has not masked */
     BOOL                timer_ok;
 
     /* I/O pipeline (NVME_MAX_INFLIGHT inflight slots) */
@@ -230,6 +231,10 @@ struct NVMeController {
     UBYTE                    admin_cq_phase;
     UWORD                    next_cmd_id;
     volatile ULONG           admin_cq_isr_pos;  /* (phase << 16 | head) for the ISR */
+    /* Vector state, see nvme_irq.h. */
+    volatile BOOL    irq_masked;
+    BOOL             irq_unmask_due;  /* unmask when the last holder is done */
+    ULONG            irq_holds;
     volatile BOOL            admin_dead;    /* an admin command timed out: issue no more
                                              * until its CQE turns up or a reset */
 

@@ -19,6 +19,7 @@
  */
 
 #include "nvme_admin.h"
+#include "nvme_irq.h"
 #include "nvme_device.h"
 #include "nvme_stats.h"
 #include <exec/exec.h>
@@ -59,7 +60,7 @@ static inline void identify_sync(struct NVMeController *ctrl)
 
 /* Consume one admin CQE if there is one.  Caller holds io_lock. */
 static BOOL reap_admin_cqe(struct NVMeController *ctrl, UWORD *cid,
-                           UWORD *status, ULONG *dw0)
+                           UWORD *status, ULONG *dw0, uint64 *seen)
 {
     ULONG  off   = (ULONG)ctrl->admin_cq_head * NVME_CQE_SIZE;
     UBYTE *entry = (UBYTE *)ctrl->admin_cq.virt + off;
@@ -69,6 +70,16 @@ static BOOL reap_admin_cqe(struct NVMeController *ctrl, UWORD *cid,
     UWORD phase_status = (UWORD)(dw3 >> 16);
     if (NVME_CQE_PHASE(phase_status) != ctrl->admin_cq_phase)
         return FALSE;
+
+    /* The doorbell below needs the vector masked (nvme_irq.h).  If it is
+     * not, the ISR is about to do that; 10 ms without it means that
+     * interrupts do not work, and then there is nothing to upset. */
+    if (*seen == 0)
+        *seen = nvme_read_tbr();
+    if (!NVMe_HoldVector(ctrl, nvme_read_tbr() - *seen >
+                               nvme_secs_to_ticks(1) / 100))
+        return FALSE;
+    *seen = 0;
     nvme_rmb();   /* the rest of the entry only after its phase bit */
 
     *cid    = (UWORD)(dw3 & 0xFFFF);
@@ -83,6 +94,7 @@ static BOOL reap_admin_cqe(struct NVMeController *ctrl, UWORD *cid,
      * pending, i.e. answer "not ours" to our own interrupt. */
     nvme_w32(ctrl->iobase + NVME_CQ_HEAD_DB(0, ctrl->cap_dstrd), ctrl->admin_cq_head);
     ctrl->admin_cq_isr_pos = ((ULONG)ctrl->admin_cq_phase << 16) | ctrl->admin_cq_head;
+    NVMe_DropVector(ctrl);
     return TRUE;
 }
 
@@ -95,7 +107,8 @@ void NVMe_DrainAdminCQ(struct NVMeController *ctrl)
     if (ctrl->admin_dead && !ctrl->dead) {
         UWORD cid, status;
         ULONG dw0;
-        while (reap_admin_cqe(ctrl, &cid, &status, &dw0)) {
+        uint64 seen = 0;
+        while (reap_admin_cqe(ctrl, &cid, &status, &dw0, &seen)) {
             DPRINTF(IExec, "[nvme.device:admin] late CQE cid=%u - admin queue"
                            " is alive after all\n", cid);
             ctrl->admin_dead = FALSE;
@@ -117,9 +130,6 @@ UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
      * caller the full timeout. */
     if (ctrl->admin_dead || ctrl->dead)
         return 0xFFFF;
-
-    /* Mask vector 0 while we poll the admin CQ ourselves. */
-    nvme_w32(base + NVME_REG_INTMS, 1);
 
     UWORD cid = ctrl->next_cmd_id++;
     if (ctrl->next_cmd_id == 0) ctrl->next_cmd_id = 1;
@@ -147,12 +157,13 @@ UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
     uint64  deadline = nvme_read_tbr() + nvme_secs_to_ticks(NVME_ADMIN_TIMEOUT_SECS);
     UWORD   status   = 0xFFFF;
     ULONG   spins    = 0;
+    uint64  seen     = 0;
 
     for (;;) {
         UWORD cqe_cid, cqe_status;
         ULONG dw0;
 
-        if (reap_admin_cqe(ctrl, &cqe_cid, &cqe_status, &dw0)) {
+        if (reap_admin_cqe(ctrl, &cqe_cid, &cqe_status, &dw0, &seen)) {
             if (cqe_cid != cid) {
                 /* A completion for an earlier, timed-out admin command.
                  * Consume it and keep waiting for ours. */
@@ -187,8 +198,8 @@ UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
     if (status == 0xFFFF)
         ctrl->admin_dead = TRUE;
 
-    if (ctrl->irq_installed)
-        nvme_w32(base + NVME_REG_INTMC, 1);
+    /* The ISR masked for our completion and woke nobody. */
+    NVMe_UnmaskVector(ctrl);
 
     return status;
 }

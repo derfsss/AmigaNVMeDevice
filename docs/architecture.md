@@ -248,10 +248,9 @@ I/O CQs are created with `IEN=1` on vector 0 (`NVMe_CreateIOCQ` passes
 drains its port, rings once, unmasks `INTMC`, then `Wait()`s; the ISR
 masks and signals on every completion.  Nothing spins.  Without an IRQ
 (`polling_mode`) a 1 ms `timer.device` tick does the waking while I/O is
-in flight.  Admin commands are still polled in `NVMe_AdminCmd`, which
-masks vector 0 on entry and restores it on exit only if it found it
-unmasked; the ISR claims admin CQEs too, so an admin completion can never
-be an unclaimed level interrupt.  Before v1.70 the CQs were created with
+in flight.  Admin commands are still polled in `NVMe_AdminCmd`.  Since
+v1.71 only the ISR masks the vector, and a CQ doorbell is rung only while
+it is masked (`NVMe_HoldVector`); `include/nvme_irq.h` says why.  Before v1.70 the CQs were created with
 `IEN=0` and the unit task yield-polled at full CPU for the life of every
 I/O; see `docs/review_2026-09-03_memory_perf.md`.
 
@@ -350,7 +349,7 @@ src/
   nvme_leak.c        — Debug-only allocation counters + Expunge dump
   nvme/
     nvme_init.c      — Controller reset/enable/identify
-    nvme_admin.c     — Admin SQE/CQE (polled, INTMS bit 0 masked on entry); NVMe_RefreshSMART
+    nvme_admin.c     — Admin SQE/CQE (polled); NVMe_RefreshSMART
     nvme_io.c        — I/O Submit / Flush / Harvest + PRP1/PRP2/PRP-list build
     nvme_irq.c       — Per-controller INTx ISR + install/remove
   pci/
