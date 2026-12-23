@@ -6,11 +6,11 @@
  * ctrl->io_lock, and all completions are consumed by polling the
  * admin CQ phase bit.
  *
- * Interrupts: vector 0 is masked on entry and restored on exit to the
- * state it had before (a read of INTMS returns the current mask,
- * NVMe 1.4 §3.1.3).  Masking blindly and never restoring would leave a
- * unit task that is asleep in Wait() with I/O in flight waiting for an
- * interrupt that can no longer arrive.
+ * Interrupts: vector 0 is masked on entry and, once an interrupt server
+ * exists, always unmasked on exit.  Leaving it masked could strand a unit
+ * task that is asleep in Wait() with I/O in flight.  A unit task may
+ * unmask it meanwhile; the ISR then masks it again for a pending admin
+ * CQE without waking anybody, and our exit undoes that too.
  *
  * The CPU sees SQE memory as big-endian bytes; NVMe expects little-
  * endian.  dma_w32 / dma_r32 below apply the swap per 32-bit DWORD.
@@ -57,6 +57,53 @@ static inline void identify_sync(struct NVMeController *ctrl)
     NVMe_DmaFlush(&ctrl->identify, 0, ctrl->identify.size);
 }
 
+/* Consume one admin CQE if there is one.  Caller holds io_lock. */
+static BOOL reap_admin_cqe(struct NVMeController *ctrl, UWORD *cid,
+                           UWORD *status, ULONG *dw0)
+{
+    ULONG  off   = (ULONG)ctrl->admin_cq_head * NVME_CQE_SIZE;
+    UBYTE *entry = (UBYTE *)ctrl->admin_cq.virt + off;
+
+    NVMe_DmaFlush(&ctrl->admin_cq, off, NVME_CQE_SIZE);
+    ULONG dw3          = dma_r32(entry + 12);
+    UWORD phase_status = (UWORD)(dw3 >> 16);
+    if (NVME_CQE_PHASE(phase_status) != ctrl->admin_cq_phase)
+        return FALSE;
+    nvme_rmb();   /* the rest of the entry only after its phase bit */
+
+    *cid    = (UWORD)(dw3 & 0xFFFF);
+    *status = NVME_CQE_STATUS(phase_status);
+    *dw0    = dma_r32(entry + 0);
+
+    ctrl->admin_cq_head = (ctrl->admin_cq_head + 1) % NVME_ADMIN_QUEUE_DEPTH;
+    if (ctrl->admin_cq_head == 0)
+        ctrl->admin_cq_phase ^= 1;
+    /* Doorbell first, then the ISR's view: the other way round an
+     * interrupt in between would find the line asserted and nothing
+     * pending, i.e. answer "not ours" to our own interrupt. */
+    nvme_w32(ctrl->iobase + NVME_CQ_HEAD_DB(0, ctrl->cap_dstrd), ctrl->admin_cq_head);
+    ctrl->admin_cq_isr_pos = ((ULONG)ctrl->admin_cq_phase << 16) | ctrl->admin_cq_head;
+    return TRUE;
+}
+
+void NVMe_DrainAdminCQ(struct NVMeController *ctrl)
+{
+    struct ExecIFace *IExec = ctrl->dev_base->IExec;
+
+    if (!IExec->AttemptSemaphore(&ctrl->io_lock))
+        return;
+    if (ctrl->admin_dead && !ctrl->dead) {
+        UWORD cid, status;
+        ULONG dw0;
+        while (reap_admin_cqe(ctrl, &cid, &status, &dw0)) {
+            DPRINTF(IExec, "[nvme.device:admin] late CQE cid=%u - admin queue"
+                           " is alive after all\n", cid);
+            ctrl->admin_dead = FALSE;
+        }
+    }
+    IExec->ReleaseSemaphore(&ctrl->io_lock);
+}
+
 UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
                     ULONG *dw0_out)
 {
@@ -66,12 +113,12 @@ UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
 
     if (dw0_out) *dw0_out = 0;
 
-    /* Mask vector 0 while we poll the admin CQ ourselves, and remember
-     * whether it was unmasked so we can hand it back afterwards.  An
-     * unclaimed admin CQE on a shared level-triggered line used to
-     * hard-freeze Pegasos2 (history.md Session 8); the ISR now also
-     * claims admin CQEs, this mask is the second line of defence. */
-    BOOL was_unmasked = (nvme_r32(base + NVME_REG_INTMS) & 1u) == 0;
+    /* A controller that lost one admin command would cost every further
+     * caller the full timeout. */
+    if (ctrl->admin_dead || ctrl->dead)
+        return 0xFFFF;
+
+    /* Mask vector 0 while we poll the admin CQ ourselves. */
     nvme_w32(base + NVME_REG_INTMS, 1);
 
     UWORD cid = ctrl->next_cmd_id++;
@@ -97,42 +144,28 @@ UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
     /* Poll admin CQ — wall-clock bounded to protect against a dead
      * controller.  Iteration counts are a different number of seconds
      * on every CPU in the fleet. */
-    UBYTE  *cq_base  = (UBYTE *)ctrl->admin_cq.virt;
     uint64  deadline = nvme_read_tbr() + nvme_secs_to_ticks(NVME_ADMIN_TIMEOUT_SECS);
     UWORD   status   = 0xFFFF;
     ULONG   spins    = 0;
 
     for (;;) {
-        ULONG  off   = (ULONG)ctrl->admin_cq_head * NVME_CQE_SIZE;
-        UBYTE *entry = cq_base + off;
-        NVMe_DmaFlush(&ctrl->admin_cq, off, NVME_CQE_SIZE);
-        ULONG  dw3          = dma_r32(entry + 12);
-        UWORD  phase_status = (UWORD)(dw3 >> 16);
-        UWORD  cqe_cid      = (UWORD)(dw3 & 0xFFFF);
+        UWORD cqe_cid, cqe_status;
+        ULONG dw0;
 
-        if (NVME_CQE_PHASE(phase_status) == ctrl->admin_cq_phase) {
-            ULONG dw0 = dma_r32(entry + 0);
-
-            ctrl->admin_cq_head = (ctrl->admin_cq_head + 1) % NVME_ADMIN_QUEUE_DEPTH;
-            if (ctrl->admin_cq_head == 0)
-                ctrl->admin_cq_phase ^= 1;
-            ctrl->admin_cq_isr_pos = ((ULONG)ctrl->admin_cq_phase << 16) | ctrl->admin_cq_head;
-            nvme_w32(base + NVME_CQ_HEAD_DB(0, ctrl->cap_dstrd), ctrl->admin_cq_head);
-
+        if (reap_admin_cqe(ctrl, &cqe_cid, &cqe_status, &dw0)) {
             if (cqe_cid != cid) {
                 /* A completion for an earlier, timed-out admin command.
                  * Consume it and keep waiting for ours. */
                 DPRINTF(IExec, "[nvme.device:admin] stale CQE cid=%u (want %u)"
                                " status=0x%04lx — skipped\n",
-                        cqe_cid, cid, (ULONG)NVME_CQE_STATUS(phase_status));
+                        cqe_cid, cid, (ULONG)cqe_status);
                 continue;
             }
 
-            status = NVME_CQE_STATUS(phase_status);
+            status = cqe_status;
             if (dw0_out) *dw0_out = dw0;
-            DPRINTF(IExec, "[nvme.device:admin] CQE cid=%u raw_status=0x%04lx"
-                           " status=0x%04lx dw0=0x%08lx\n",
-                    cid, (ULONG)phase_status, (ULONG)status, dw0);
+            DPRINTF(IExec, "[nvme.device:admin] CQE cid=%u status=0x%04lx"
+                           " dw0=0x%08lx\n", cid, (ULONG)status, dw0);
             break;
         }
 
@@ -154,7 +187,7 @@ UWORD NVMe_AdminCmd(struct NVMeController *ctrl, struct nvme_sqe *sqe,
     if (status == 0xFFFF)
         ctrl->admin_dead = TRUE;
 
-    if (was_unmasked)
+    if (ctrl->irq_installed)
         nvme_w32(base + NVME_REG_INTMC, 1);
 
     return status;
@@ -206,13 +239,12 @@ BOOL NVMe_IdentifyController(struct NVMeController *ctrl)
      * each covering page_size = 4 KiB, for 512 × 4 KiB = 2 MiB of
      * contiguous coverage past PRP1.  Going above 2 MiB would need
      * a chained PRP-list-of-PRP-lists which we don't implement. */
-    if (id->mdts > 0) {
-        ULONG mdts_bytes = (1u << id->mdts) * ctrl->page_size;
-        ULONG sanity_cap = 2u * 1024u * 1024u;
-        ctrl->max_transfer_bytes = (mdts_bytes < sanity_cap) ? mdts_bytes
-                                                             : sanity_cap;
-    } else {
-        ctrl->max_transfer_bytes = 2u * 1024u * 1024u;
+    ctrl->max_transfer_bytes = 2u * 1024u * 1024u;
+    /* mdts is a full byte; from 2^20 pages up the product would wrap. */
+    if (id->mdts > 0 && id->mdts < 16) {
+        uint64 mdts_bytes = (uint64)ctrl->page_size << id->mdts;
+        if (mdts_bytes < ctrl->max_transfer_bytes)
+            ctrl->max_transfer_bytes = (ULONG)mdts_bytes;
     }
 
     /* NVMe 1.4 Identify Controller puts Optional NVM Command Support
@@ -420,9 +452,26 @@ BOOL NVMe_IdentifyNamespace(struct NVMeController *ctrl, struct NVMeUnit *unit)
     ULONG nsze_hi = dma_r32(buf + 4);
     unit->total_blocks = ((uint64)nsze_hi << 32) | nsze_lo;
 
-    UBYTE flbas_idx = buf[26] & 0xF;
+    /* FLBAS [3:0] is the format index; bits [6:5] extend it when the
+     * controller lists more than 16 formats. */
+    ULONG flbas_idx = buf[26] & 0xF;
+    if (buf[25] > 15)
+        flbas_idx |= (ULONG)(buf[26] & 0x60) >> 1;
     ULONG lbaf_val  = dma_r32(buf + 128 + flbas_idx * 4);
     ULONG lbads     = NVME_LBAF_LBADS(lbaf_val);
+    ULONG meta      = NVME_LBAF_MS(lbaf_val);
+
+    /* Metadata would travel with every block (or need a buffer of its
+     * own) and overrun the caller's memory; a block must fit the bounce
+     * buffer and one command.  Always logged: the user can reformat. */
+    if (meta != 0 || lbads < 9 || lbads > 16 ||
+        (1u << lbads) > ctrl->max_transfer_bytes) {
+        IExec->DebugPrintF("[%s] controller %lu namespace %lu: unsupported"
+                           " format (2^%lu-byte blocks, %lu bytes metadata)"
+                           " - skipped\n",
+                           DEVNAME, ctrl->ctrl_idx, unit->nsid, lbads, meta);
+        return FALSE;
+    }
     unit->block_size  = 1u << lbads;
     unit->block_shift = lbads;
 
@@ -458,6 +507,21 @@ BOOL NVMe_CreateIOCQ(struct NVMeController *ctrl, struct NVMeUnit *unit)
         return FALSE;
     }
     return TRUE;
+}
+
+BOOL NVMe_DeleteIOCQ(struct NVMeController *ctrl, struct NVMeUnit *unit)
+{
+    struct ExecIFace *IExec = ctrl->dev_base->IExec;
+
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.cdw0  = NVME_ADMIN_DELETE_CQ;
+    sqe.cdw10 = unit->queue_id;
+
+    IExec->ObtainSemaphore(&ctrl->io_lock);
+    UWORD status = NVMe_AdminCmd(ctrl, &sqe, NULL);
+    IExec->ReleaseSemaphore(&ctrl->io_lock);
+    return status == NVME_STATUS_SUCCESS;
 }
 
 BOOL NVMe_CreateIOSQ(struct NVMeController *ctrl, struct NVMeUnit *unit)
@@ -524,17 +588,19 @@ BOOL NVMe_RefreshSMART(struct NVMeController *ctrl)
     identify_sync(ctrl);
     UWORD status = NVMe_AdminCmd(ctrl, &sqe, NULL);
     identify_sync(ctrl);
-    IExec->ReleaseSemaphore(&ctrl->io_lock);
 
     if (status != NVME_STATUS_SUCCESS) {
+        IExec->ReleaseSemaphore(&ctrl->io_lock);
         DPRINTF(IExec, "[nvme.device:admin] ctrl %lu SMART refresh failed"
                        " status=0x%04x\n", ctrl->ctrl_idx, status);
         return FALSE;
     }
 
-    /* Parse the Health Information Log (NVMe 1.4 §5.14.1.2). */
+    /* Parse the Health Information Log (NVMe 1.4 §5.14.1.2) while the
+     * page is still ours: the next admin command reuses it. */
     UBYTE *b = (UBYTE *)ctrl->identify.virt;
-    struct NVMeSMARTCache *sc = &ctrl->smart_cache;
+    struct NVMeSMARTCache fresh;
+    struct NVMeSMARTCache *sc = &fresh;
 
     sc->critical_warning = b[0];
     sc->temp_k           = (UWORD)(b[1] | (b[2] << 8));
@@ -555,6 +621,11 @@ BOOL NVMe_RefreshSMART(struct NVMeController *ctrl)
 
     sc->last_refresh_tbr = nvme_read_tbr();
     sc->valid            = TRUE;
+    IExec->ReleaseSemaphore(&ctrl->io_lock);
+
+    IExec->Forbid();
+    ctrl->smart_cache = fresh;
+    IExec->Permit();
 
     DPRINTF(IExec, "[nvme.device:admin] ctrl %lu SMART: temp=%luK"
                    " spare=%u%% life=%u%% pcycles(lo)=%lu poh(lo)=%lu\n",

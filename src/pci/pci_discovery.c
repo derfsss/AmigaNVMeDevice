@@ -75,7 +75,11 @@ BOOL DiscoverNVMe(struct NVMeBase *devBase)
 
     devBase->num_controllers = 0;
 
-    for (ULONG idx = 0; idx < NVME_MAX_CONTROLLERS; idx++) {
+    /* idx counts candidates, not controllers: a skipped one must not use up
+     * a slot.  The bound only guards against a FindDeviceTags that never
+     * runs out. */
+    for (ULONG idx = 0;
+         idx < 32 && devBase->num_controllers < NVME_MAX_CONTROLLERS; idx++) {
         struct PCIDevice *dev = IPCI->FindDeviceTags(
             FDT_Class,     NVME_PCI_CLASS,
             FDT_ClassMask, NVME_PCI_CLASS_MASK,

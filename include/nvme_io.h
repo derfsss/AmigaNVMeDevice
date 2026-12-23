@@ -6,8 +6,8 @@
  *
  * Each NVMeUnit owns a dedicated I/O SQ/CQ pair (queue ID = unit_num+1).
  * I/O commands are asynchronous: BeginIO queues an IORequest to the
- * unit's message port, the unit task calls NVMeIO_Submit (below) which
- * reserves an inflight slot and rings the SQ tail doorbell; completion
+ * unit's message port, the unit task calls NVMeIO_SubmitNoRing (below)
+ * which reserves an inflight slot, and then rings the SQ tail doorbell; completion
  * is delivered by NVMeIO_Harvest, called from the unit task when the
  * ISR signals arrival of one or more CQEs (or on the polling tick).
  *
@@ -39,43 +39,40 @@
  *                                  PRP2 = phys of a pre-allocated PRP
  *                                  list page holding the remainder
  *
- * Timeouts: every wait is bounded by the time base (NVME_IO_TIMEOUT_SECS).
- * A command that times out has its slot parked as a "zombie" — the
- * controller still owns the CID, so the slot is not reused until the CQE
- * arrives — and a best-effort Admin Abort is issued.
+ * Timeouts: a command that exceeds NVME_IO_TIMEOUT_SECS is aborted; if
+ * the controller does not complete it even then, the controller is reset.
+ * Its IORequest is replied, and its buffer released, only once the
+ * controller can no longer write to it.
  */
 
 #include "nvme_device.h"
 #include <exec/io.h>
 
 /*
- * NVMeIO_Submit — reserve an inflight slot, build an NVMe Read or Write
- * SQE for ioreq, and ring the SQ tail doorbell.
+ * NVMeIO_SubmitNoRing — reserve an inflight slot and build an NVMe Read or
+ * Write SQE.  `byte_offset`, `data` and `length` say what to transfer
+ * (ioreq's own fields are not looked at, so that one request can be split
+ * over several commands); the caller has checked range and alignment, and
+ * `length` is at most ctrl->max_transfer_bytes.  A transfer larger than
+ * NVME_BOUNCE_SIZE needs a 4-byte aligned buffer (PRP rule).
+ *
+ * With `sync` the completion does not reply ioreq; the caller waits for
+ * NVMeIO_SlotDone and reads inflight[slot].result.
  *
  * Context: unit task only.  Must not be called from ISR.
  *
- * Returns  0 — slot reserved, IORequest held; completion will arrive via
- *               NVMeIO_Harvest → ReplyMsg.
- *         -1 — no free slot.  Caller should wait (NVMeIO_WaitUntil with
- *              NVMeIO_AnySlotFree) and retry.
- *       < -1 — hard error (io_Error already set, caller replies now).
+ * Returns >= 0 — submitted.  With `sync`, the slot number + 1.
+ *           -1 — no free slot.  Caller waits (NVMeIO_WaitUntil with
+ *                NVMeIO_AnySlotFree) and retries.
+ *         < -1 — hard error (io_Error already set, caller replies now).
  *
- * Internally this is a wrapper that calls NVMeIO_SubmitNoRing followed
- * immediately by NVMeIO_RingSQ; callers that need to batch several
- * submissions behind a single doorbell write should invoke those two
- * primitives directly instead.
- */
-LONG NVMeIO_Submit(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                   struct IOStdReq *ioreq, BOOL is_write);
-
-/*
- * NVMeIO_SubmitNoRing — identical semantics to NVMeIO_Submit but does
- * NOT ring the SQ tail doorbell.  The caller MUST follow up with a
- * call to NVMeIO_RingSQ(unit) before any submitted command can make
- * progress on the device; failing to ring leaves the I/O stalled.
+ * Does NOT ring the SQ tail doorbell: the caller MUST follow up with
+ * NVMeIO_RingSQ (or NVMeIO_WaitUntil, which does it).
  */
 LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                         struct IOStdReq *ioreq, BOOL is_write);
+                         struct IOStdReq *ioreq, BOOL is_write,
+                         uint64 byte_offset, APTR data, ULONG length,
+                         BOOL sync);
 
 /*
  * NVMeIO_RingSQ — publish the unit's current SQ tail to the controller
@@ -100,25 +97,24 @@ LONG NVMeIO_Flush(struct NVMeBase *devBase, struct NVMeUnit *unit,
  * UNMAP) where the SCSI response depends on the NVMe status.
  *
  * Caller supplies a pre-built SQE (opcode + nsid + prp1/prp2 + cdw10-15);
- * the CID is assigned internally.  The slot is flagged `suppress_reply`
+ * the CID is assigned internally.  The slot is flagged `sync`
  * so the ordinary Harvest path does not ReplyMsg the owning IORequest —
  * the caller owns that and will reply it once it has translated the
  * NVMe status into SCSI fields.
  *
  * Context: unit task only.
  *
- * Returns the NVMe 16-bit status word (0 = success; 0xFFFE = no free
- * slot; 0xFFFD = timeout; 0xFFxx = device-side NVMe error).
+ * Returns 0 or the io_Error value the NVMe status translates to.
  */
-UWORD NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                           struct IOStdReq *ioreq, struct nvme_sqe *sqe);
+LONG NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                          struct IOStdReq *ioreq, struct nvme_sqe *sqe);
 
 /*
  * NVMeIO_Harvest — drain all pending CQEs on unit's I/O CQ.
  *
  * Context: unit task only.  For each CQE whose phase bit matches the
  * expected value:
- *   - Match CID back to an inflight slot (a zombie slot is released)
+ *   - Match CID back to an inflight slot
  *   - Translate NVMe status → io_Error
  *   - Copy bounce → user buffer (on read completions) or EndDMA
  *   - Call ReplyMsg on the held IORequest
@@ -135,19 +131,22 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit);
 typedef BOOL (*NVMeIO_Pred)(struct NVMeUnit *unit, APTR arg);
 
 /* Predicates for NVMeIO_WaitUntil. */
-BOOL NVMeIO_AnySlotFree(struct NVMeUnit *unit, APTR unused);   /* a non-zombie free slot */
+BOOL NVMeIO_AnySlotFree(struct NVMeUnit *unit, APTR unused);
+BOOL NVMeIO_NoneInflight(struct NVMeUnit *unit, APTR unused);
 BOOL NVMeIO_SlotDone(struct NVMeUnit *unit, APTR slot_as_ptr); /* inflight[slot].ioreq == NULL */
 
 /*
- * NVMeIO_WaitUntil — harvest, test `pred`, and if not yet satisfied
- * sleep until the ISR signals a completion or the polling tick fires,
- * repeating until `pred` is TRUE or `timeout_secs` have elapsed on the
- * time base.  Unmasks the interrupt vector before each sleep.
+ * NVMeIO_WaitUntil — publish batched SQEs, then harvest, run the watchdog
+ * and sleep until `pred` is TRUE.  Always returns: the watchdog ends every
+ * command in bounded time.  Unmasks the interrupt before each sleep.
  *
- * Context: unit task only.  Returns TRUE if pred was satisfied.
+ * Context: unit task only.
  */
-BOOL NVMeIO_WaitUntil(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                      NVMeIO_Pred pred, APTR arg, ULONG timeout_secs);
+void NVMeIO_WaitUntil(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                      NVMeIO_Pred pred, APTR arg);
+
+/* Watchdog tick while I/O is in flight and interrupts do the waking. */
+#define NVME_WATCHDOG_TICK_US  1000000u
 
 /*
  * NVMeIO_Sleep — the unit task's one sleep primitive.  Waits for the
@@ -161,19 +160,16 @@ ULONG NVMeIO_Sleep(struct NVMeBase *devBase, struct NVMeUnit *unit,
                    ULONG extra_mask, ULONG tick_us);
 
 /*
- * NVMeIO_TimeoutSlot — park a timed-out slot: release its DMA pin,
- * mark it zombie (the CID stays reserved until the CQE arrives), bump
- * the timeout counter, and issue a best-effort Admin Abort.  Does NOT
- * reply the IORequest; the caller still holds that pointer and does.
+ * NVMeIO_Watchdog — recovery.  Cheap when there is nothing to do; call it
+ * on every pass of a loop that waits.
+ *
+ *   - commands older than NVME_IO_TIMEOUT_SECS: Abort, and if that does
+ *     not complete them within NVME_ABORT_GRACE_SECS, reset the controller;
+ *   - a controller that is gone, in a fatal state or not ready while we
+ *     have commands in flight: reset it at once;
+ *   - after a reset (ours or another unit's): fail what was in flight with
+ *     TDERR_NotSpecified and re-create this unit's queues.
  */
-void NVMeIO_TimeoutSlot(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                        LONG slot);
-
-/*
- * NVMeIO_CheckTimeouts — for every asynchronous inflight slot older
- * than NVME_IO_TIMEOUT_SECS, park it and reply its IORequest with
- * IOERR_ABORTED.  Called by the event loop's watchdog tick.
- */
-void NVMeIO_CheckTimeouts(struct NVMeBase *devBase, struct NVMeUnit *unit);
+void NVMeIO_Watchdog(struct NVMeBase *devBase, struct NVMeUnit *unit);
 
 #endif /* NVME_IO_H */

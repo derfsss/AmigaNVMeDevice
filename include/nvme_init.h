@@ -37,9 +37,25 @@ BOOL InitNVMe(struct NVMeController *ctrl);
  * for SHST=complete, then frees admin queues and the identify buffer. */
 void CleanupNVMe(struct NVMeController *ctrl);
 
-/* CC.SHN normal shutdown + bounded CSTS.SHST poll, nothing else.  Used
- * by CleanupNVMe and by the exec reset callback (runs under Forbid on
- * ColdReboot, so it touches registers only). */
+/* Mask the interrupt, CC.SHN normal shutdown + bounded CSTS.SHST poll,
+ * then stop all DMA.  Used by CleanupNVMe and by the exec reset callback
+ * (runs under Forbid on ColdReboot, so it touches registers only). */
 void NVMe_ShutdownController(struct NVMeController *ctrl);
+
+/* Make sure the controller can no longer touch memory: CC.EN=0 and wait
+ * for CSTS.RDY=0; if it does not obey, take PCI bus mastering away.
+ * Returns FALSE when it came to that (the controller is then unusable). */
+BOOL NVMe_StopDMA(struct NVMeController *ctrl);
+
+/* Recover a controller that stopped answering: disable, re-enable with
+ * fresh admin queues, renegotiate.  Does nothing if ctrl->reset_epoch is
+ * no longer `seen_epoch` (another unit got there first).  Every unit task
+ * is signalled; each finds its epoch stale, fails its in-flight requests
+ * and re-creates its queues.  After NVME_MAX_RESETS fruitless resets, or
+ * if the controller does not come back, ctrl->dead is set.
+ *
+ * Context: unit task only.  `why` goes to the always-on log line. */
+void NVMe_ResetController(struct NVMeController *ctrl, ULONG seen_epoch,
+                          const char *why);
 
 #endif /* NVME_INIT_H */

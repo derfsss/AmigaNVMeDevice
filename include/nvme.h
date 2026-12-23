@@ -269,6 +269,8 @@ struct nvme_id_ns {
  * E.g. LBADS=9 → 512 bytes, LBADS=12 → 4096 bytes.
  * lba_size = 1u << NVME_LBAF_LBADS(val) */
 #define NVME_LBAF_LBADS(lbaf_val)  (((lbaf_val) >> 16) & 0xFF)
+/* Metadata bytes per LBA, bits [15:0]. */
+#define NVME_LBAF_MS(lbaf_val)     ((lbaf_val) & 0xFFFF)
 
 /* ------------------------------------------------------------------ */
 /* Identify Controller data (4096 bytes, partial)                      */
@@ -382,6 +384,8 @@ struct nvme_id_ctrl {
 
 #define NVME_IO_TIMEOUT_SECS      30   /* I/O command (Linux default)          */
 #define NVME_ADMIN_TIMEOUT_SECS   10   /* admin command                        */
+#define NVME_ABORT_GRACE_SECS      5   /* after Abort, before a controller reset */
+#define NVME_MAX_RESETS            3   /* in a row without one good completion */
 #define NVME_READY_TIMEOUT_MAX_S  20   /* cap on the CAP.TO-scaled ready wait  */
 #define NVME_READY_TIMEOUT_MIN_S   5   /* floor for the same                   */
 #define NVME_SHUTDOWN_TIMEOUT_S    2   /* CC.SHN → CSTS.SHST at Expunge/reset  */

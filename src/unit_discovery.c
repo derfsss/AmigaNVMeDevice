@@ -80,6 +80,13 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
         }
         NVME_LEAK_INC(nvme_leak_vec);
 
+        /* A struct Unit starts with a message port; make it a valid one. */
+        struct MsgPort *up = &unit->unit_Base.unit_MsgPort;
+        up->mp_Node.ln_Type = NT_MSGPORT;
+        up->mp_Flags        = PA_IGNORE;
+        IExec->NewList(&up->mp_MsgList);
+        IExec->NewList((struct List *)&unit->held);
+
         unit->unit_num    = devBase->num_global_units;  /* flat numbering */
         unit->nsid        = nsids[i];
         unit->queue_id    = (UWORD)(ctrl->num_units + 1);  /* 1-based, local */
@@ -120,9 +127,21 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
         unit->io_cq_head    = 0;
         unit->io_cq_phase   = 1;
         unit->io_cq_isr_pos = (1u << 16) | 0u;
+        unit->epoch         = ctrl->reset_epoch;
 
-        if (!NVMe_CreateIOCQ(ctrl, unit) || !NVMe_CreateIOSQ(ctrl, unit)) {
-            free_unit(devBase, unit);
+        BOOL cq_ok = NVMe_CreateIOCQ(ctrl, unit);
+        if (!cq_ok || !NVMe_CreateIOSQ(ctrl, unit)) {
+            /* The rings may go back only if the controller surely does not
+             * know them: after a timeout it might, and a completion queue
+             * outlives the failure of its submission queue. */
+            BOOL forgotten = !ctrl->admin_dead &&
+                             (!cq_ok || NVMe_DeleteIOCQ(ctrl, unit));
+            if (forgotten)
+                free_unit(devBase, unit);
+            else
+                DLOG(IExec, "[nvme.device:discovery] ctrl %lu: keeping the"
+                            " rings of queue %u, the controller may still"
+                            " use them\n", ctrl->ctrl_idx, unit->queue_id);
             continue;
         }
 

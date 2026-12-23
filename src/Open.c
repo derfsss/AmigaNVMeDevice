@@ -4,7 +4,9 @@
  * Called by OpenDevice() for every unit open.  On the FIRST open of a
  * given unit it lazily spawns the unit's async I/O task (bringing up
  * DMA bounces, PRP pages, and the message port).  On subsequent opens
- * it just bumps the unit's open_count.
+ * it just bumps the unit's open_count.  open_lock serialises all of it
+ * with other opens and closes: starting the task Waits, which would let a
+ * second opener start a second one.
  *
  * The first open of any unit on a controller also arms interrupts for
  * that controller, in this order:
@@ -42,7 +44,9 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
     struct NVMeBase *devBase = (struct NVMeBase *)Self->Data.LibBase;
     struct NVMeUnit *unit;
 
+    /* Counted first, so an Expunge while the unit starts finds it open. */
     devBase->dev_Base.dd_Library.lib_OpenCnt++;
+    devBase->IExec->ObtainSemaphore(&devBase->open_lock);
 
 #ifdef DEBUG
     {
@@ -66,8 +70,8 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
         goto bailout;
     }
 
-    /* Start unit task on first open */
-    if (unit->open_count == 0) {
+    /* Start unit task on the first open ever; it stays from then on. */
+    if (unit->task == NULL) {
         struct NVMeController *ctrl = unit->ctrl;
 
         if (ctrl && !ctrl->irq_attempted) {
@@ -85,8 +89,9 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
 
         /* A harvester now exists for this controller, so it is finally
          * safe to let the function drive INTx.  The PCI INTx-disable
-         * bit was left SET through resident init (pci_discovery.c). */
-        if (ctrl && ctrl->pciDevice && !ctrl->intx_enabled) {
+         * bit was left SET through resident init (pci_discovery.c).
+         * Without an interrupt server it stays set: nobody would claim. */
+        if (ctrl && ctrl->pciDevice && ctrl->irq_installed && !ctrl->intx_enabled) {
             UWORD cmd = ctrl->pciDevice->ReadConfigWord(PCI_COMMAND);
             cmd &= (UWORD)~PCI_COMMAND_INT_DISABLE;
             ctrl->pciDevice->WriteConfigWord(PCI_COMMAND, cmd);
@@ -95,14 +100,17 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
     }
 
     unit->open_count++;
+    unit->unit_Base.unit_OpenCnt++;
     ioreq->io_Unit                        = (struct Unit *)unit;
     ioreq->io_Error                       = 0;
     ioreq->io_Message.mn_Node.ln_Type     = NT_REPLYMSG;
 
     devBase->dev_Base.dd_Library.lib_Flags &= ~LIBF_DELEXP;
+    devBase->IExec->ReleaseSemaphore(&devBase->open_lock);
     return devBase;
 
 bailout:
+    devBase->IExec->ReleaseSemaphore(&devBase->open_lock);
     ioreq->io_Unit   = (struct Unit *)-1;
     ioreq->io_Device = (struct Device *)-1;
     devBase->dev_Base.dd_Library.lib_OpenCnt--;

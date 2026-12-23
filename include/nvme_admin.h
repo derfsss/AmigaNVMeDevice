@@ -53,6 +53,13 @@ BOOL NVMe_IdentifyNamespace(struct NVMeController *ctrl, struct NVMeUnit *unit);
 /* Admin Create I/O Completion Queue (unit->queue_id), IEN=1 on vector 0. */
 BOOL NVMe_CreateIOCQ(struct NVMeController *ctrl, struct NVMeUnit *unit);
 
+/* Admin Delete I/O Completion Queue, for when Create SQ failed after it. */
+BOOL NVMe_DeleteIOCQ(struct NVMeController *ctrl, struct NVMeUnit *unit);
+
+/* After an admin timeout (ctrl->admin_dead): consume completions that
+ * turned up late.  If any did, the admin queue is usable again. */
+void NVMe_DrainAdminCQ(struct NVMeController *ctrl);
+
 /* Admin Create I/O Submission Queue, paired with the CQ of the same
  * queue ID. */
 BOOL NVMe_CreateIOSQ(struct NVMeController *ctrl, struct NVMeUnit *unit);

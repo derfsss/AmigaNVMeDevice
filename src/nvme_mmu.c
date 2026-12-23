@@ -23,6 +23,11 @@ static struct MMUIFace *get_immu(struct ExecIFace *IExec)
 
 void NVMe_MMU_SetupBAR(struct ExecIFace *IExec, struct PCIResourceRange *bar)
 {
+    /* No CPU mapping reported (iobase then falls back to the physical
+     * address): there is no page here whose attributes are ours to set. */
+    if (bar && bar->BaseAddress == 0)
+        return;
+
     if (!bar || !(bar->Flags & PCI_RANGE_MEMORY))
         return;
 

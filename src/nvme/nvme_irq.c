@@ -15,7 +15,7 @@
  * froze Pegasos2 in history.md Session 8).
  *
  * On claim: mask INTMS (this controller only) so the IRQ line can
- * de-assert while the task drains; signal each unit task; return 1.
+ * de-assert while the task drains; signal each unit task whose CQ has an entry; return 1.
  * The unit task unmasks INTMC after harvesting, before it sleeps.
  *
  * The CQE peek flushes the line first (nvme_dma.h rule 2); on a
@@ -55,6 +55,8 @@ volatile ULONG nvme_isr_not_ours = 0;
  * packed in `pos`? */
 static inline BOOL cq_has_pending(const struct NVMeDmaBuf *ring, ULONG pos)
 {
+    if (pos == NVME_ISR_POS_NONE)
+        return FALSE;
     ULONG head  = pos & 0xFFFFu;
     ULONG phase = (pos >> 16) & 1u;
     ULONG off   = head * NVME_CQE_SIZE;
@@ -72,45 +74,40 @@ static ULONG nvme_irq_handler(struct ExceptionContext *ctx,
 
     nvme_isr_count++;
 
+    /* Which of this controller's CQs have something?  A unit is woken only
+     * for its own completions; each woken task harvests and unmasks. */
     BOOL ours = FALSE;
+    struct ExecIFace *IExec =
+        (struct ExecIFace *)((struct ExecBase *)*((ULONG *)4))->MainInterface;
 
-    /* Peek each of this controller's unit I/O CQ heads. */
+    /* An admin completion normally wakes nobody: whoever issued the command
+     * is polling for it and unmasks the vector when done.  After an admin
+     * timeout there is no such poller, so a unit task must drain it. */
+    BOOL admin = ctrl->admin_cq.virt &&
+                 cq_has_pending(&ctrl->admin_cq, ctrl->admin_cq_isr_pos);
+    BOOL wake_all = admin && ctrl->admin_dead;
+
     for (ULONG i = 0; i < ctrl->num_units; i++) {
         struct NVMeUnit *unit = ctrl->units[i];
-        if (unit && unit->io_cq.virt &&
-            cq_has_pending(&unit->io_cq, unit->io_cq_isr_pos)) {
+        if (!unit || !unit->io_cq.virt)
+            continue;
+        BOOL pending = cq_has_pending(&unit->io_cq, unit->io_cq_isr_pos);
+        if (pending)
             ours = TRUE;
-            break;
-        }
+        if ((pending || wake_all) && unit->io_wait_task)
+            IExec->Signal(unit->io_wait_task, unit->io_signal_mask);
     }
 
-    /* And the admin CQ (polled elsewhere; we only need to mask). */
-    if (!ours && ctrl->admin_cq.virt &&
-        cq_has_pending(&ctrl->admin_cq, ctrl->admin_cq_isr_pos))
-        ours = TRUE;
-
-    if (!ours) {
+    if (!ours && !admin) {
         nvme_isr_not_ours++;
         return 0;
     }
 
     nvme_isr_claimed++;
 
-    /* Mask THIS controller's INTx vector.  Other NVMe controllers on
-     * the shared line continue to assert independently. */
+    /* Mask THIS controller's INTx vector.  Other NVMe controllers on the
+     * shared line continue to assert independently. */
     nvme_w32(ctrl->iobase + NVME_REG_INTMS, 1);
-
-    /* Signal every unit task on this controller.  Each one's Harvest
-     * will consume any CQEs on its own CQ and eventually unmask INTMC.
-     * (An admin completion needs no signal: its poller consumes it and
-     * restores the mask state it found.) */
-    struct ExecIFace *IExec =
-        (struct ExecIFace *)((struct ExecBase *)*((ULONG *)4))->MainInterface;
-    for (ULONG i = 0; i < ctrl->num_units; i++) {
-        struct NVMeUnit *unit = ctrl->units[i];
-        if (unit && unit->io_wait_task)
-            IExec->Signal(unit->io_wait_task, unit->io_signal_mask);
-    }
 
     return 1;
 }

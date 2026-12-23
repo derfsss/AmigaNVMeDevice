@@ -10,8 +10,6 @@
  *                         shadow SQ tail.  Does NOT write the doorbell.
  *   NVMeIO_RingSQ       — publish the shadow tail to the controller.
  *
- * NVMeIO_Submit is a convenience wrapper that does both back-to-back.
- *
  * NVMeIO_Harvest drains the CQ: match CID to slot, translate status,
  * reply the held IORequest, and write the CQ-head doorbell once.
  *
@@ -29,6 +27,7 @@
 
 #include "nvme_io.h"
 #include "nvme_admin.h"
+#include "nvme_init.h"
 #include "nvme_device.h"
 #include "nvme_status.h"
 #include <exec/exec.h>
@@ -36,6 +35,7 @@
 #include <exec/memory.h>
 #include <devices/newstyle.h>
 #include <devices/timer.h>
+#include <devices/trackdisk.h>
 #include <string.h>
 
 /* NVMe DMA buffer accesses (SQE writes, CQE reads) must use LE byte-swap on PPC */
@@ -63,14 +63,29 @@ static void place_sqe(struct NVMeUnit *unit, const struct nvme_sqe *src)
     NVMe_DmaFlush(&unit->io_sq, off, NVME_SQE_SIZE);
 }
 
-/* Find a free, non-zombie inflight slot for unit. Returns index or -1. */
+/* Find a free inflight slot for unit. Returns index or -1. */
 static LONG find_free_slot(struct NVMeUnit *unit)
 {
     for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-        if (unit->inflight[i].ioreq == NULL && !unit->inflight[i].zombie)
+        if (unit->inflight[i].ioreq == NULL)
             return i;
     }
     return -1;
+}
+
+static BOOL any_inflight(const struct NVMeUnit *unit)
+{
+    for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
+        if (unit->inflight[i].ioreq != NULL)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Do this unit's queues exist on the controller? */
+static inline BOOL queues_live(const struct NVMeUnit *unit)
+{
+    return unit->epoch == unit->ctrl->reset_epoch && !unit->ctrl->dead;
 }
 
 static inline void stamp_submit(struct NVMeInflight *inf)
@@ -125,17 +140,27 @@ static BOOL should_use_bounce(ULONG byte_length, APTR data_virt,
 }
 
 /*
- * NVMeIO_RingSQ — publish the current shadow tail to the device.
- * Idempotent; the doorbell register tolerates redundant writes of the
- * same value.  nvme_w32 issues `sync` before the store, so every SQE
- * and PRP-list store (and its flush) is globally performed first.
+ * NVMeIO_RingSQ — publish the current shadow tail to the device, unless
+ * it already has it.  nvme_w32 issues `sync` before the store, so every
+ * SQE and PRP-list store (and its flush) is globally performed first.
  */
 void NVMeIO_RingSQ(struct NVMeUnit *unit)
 {
     struct NVMeController *ctrl = unit->ctrl;
+    if (unit->io_sq_tail == unit->io_sq_rung || !queues_live(unit))
+        return;
     NVME_W32_DB(ctrl->pciDevice, ctrl->iobase,
                 NVME_SQ_TAIL_DB(unit->queue_id, ctrl->cap_dstrd),
                 unit->io_sq_tail);
+    unit->io_sq_rung = unit->io_sq_tail;
+#ifdef DEBUG
+    if (unit->fault_disable) {
+        /* The commands just rung are in flight now: take the controller away. */
+        unit->fault_disable = FALSE;
+        nvme_w32(ctrl->iobase + NVME_REG_CC,
+                 nvme_r32(ctrl->iobase + NVME_REG_CC) & ~NVME_CC_EN);
+    }
+#endif
 }
 
 /* Release a slot's direct-DMA pin (and any per-I/O DMAEntry array). */
@@ -154,76 +179,105 @@ static void release_direct_dma(struct ExecIFace *IExec, struct NVMeInflight *inf
     inf->dma_list = NULL;
 }
 
+/* End one command: copy or unpin its data, free the slot, then reply the
+ * IORequest or leave the result to the waiter (inf->sync).  Only for a
+ * command the controller no longer owns. */
+static void finish_slot(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                        LONG slot, LONG ioerr)
+{
+    struct ExecIFace    *IExec = devBase->IExec;
+    struct NVMeInflight *inf   = &unit->inflight[slot];
+    struct IOStdReq     *req   = inf->ioreq;
+
+    if (inf->use_bounce) {
+        if (!inf->is_write && ioerr == 0) {
+            struct NVMeDmaBuf *bb = &unit->bounce[slot];
+            /* Drop stale lines before reading the controller's data. */
+            NVMe_DmaFlush(bb, 0, inf->length);
+            IExec->CopyMem(bb->virt, inf->user_buf, inf->length);
+        }
+    } else {
+        release_direct_dma(IExec, inf);
+    }
+
+    if (unit->stats.inflight_current > 0)
+        unit->stats.inflight_current--;
+
+    inf->ioreq = NULL;   /* free slot */
+    if (inf->sync) {
+        inf->result = ioerr;
+        return;
+    }
+    req->io_Error  = (BYTE)ioerr;
+    req->io_Actual = (ioerr == 0) ? inf->length : 0;
+    IExec->ReplyMsg((struct Message *)req);
+}
+
+/* Give a slot to `ioreq` and clear everything a previous command left. */
+static struct NVMeInflight *claim_slot(struct NVMeUnit *unit, LONG slot,
+                                       struct IOStdReq *ioreq, BOOL is_write,
+                                       BOOL sync)
+{
+    struct NVMeInflight *inf = &unit->inflight[slot];
+    inf->ioreq      = ioreq;
+    inf->cmd_id     = (UWORD)(slot + 1);   /* never 0 */
+    inf->is_write   = is_write;
+    inf->abort_sent = FALSE;
+    inf->use_bounce = FALSE;
+    inf->dma_list   = NULL;
+    inf->user_buf   = NULL;
+    inf->length     = 0;
+    inf->sync       = sync;
+    inf->result     = 0;
+    return inf;
+}
+
+/* Account for a placed SQE and advance the shadow tail. */
+static void commit_slot(struct NVMeUnit *unit, struct NVMeInflight *inf)
+{
+    stamp_submit(inf);
+    unit->stats.inflight_current++;
+    if (unit->stats.inflight_current > unit->stats.inflight_peak)
+        unit->stats.inflight_peak = unit->stats.inflight_current;
+    unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
+}
+
 /*
  * NVMeIO_SubmitNoRing — reserve a slot and build the SQE without
  * ringing the SQ doorbell.  Callers batch-ring via NVMeIO_RingSQ.
  */
 LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                         struct IOStdReq *ioreq, BOOL is_write)
+                         struct IOStdReq *ioreq, BOOL is_write,
+                         uint64 byte_offset, APTR data_virt,
+                         ULONG byte_length, BOOL sync)
 {
     struct NVMeController *ctrl  = unit->ctrl;
     struct ExecIFace      *IExec = devBase->IExec;
+
+    if (ctrl->dead) {
+        ioreq->io_Error = TDERR_NotSpecified;
+        return -3;
+    }
 
     LONG slot = find_free_slot(unit);
     if (slot < 0)
         return -1; /* no free slot — caller waits and retries */
 
-    /* Compute LBA and block count from IOStdReq */
-    uint64 byte_offset;
-    ULONG byte_length = ioreq->io_Length;
-
-    if (ioreq->io_Command == TD_READ64 || ioreq->io_Command == TD_WRITE64 ||
-        ioreq->io_Command == NSCMD_TD_READ64 || ioreq->io_Command == NSCMD_TD_WRITE64 ||
-        ioreq->io_Command == NSCMD_ETD_READ64 || ioreq->io_Command == NSCMD_ETD_WRITE64) {
-        /* 64-bit offset: io_Offset = low 32 bits, io_Actual = high 32 bits */
-        byte_offset = ((uint64)ioreq->io_Actual << 32) | (uint64)ioreq->io_Offset;
-    } else {
-        byte_offset = (uint64)ioreq->io_Offset;
-    }
-
-    /* Reject anything not block-aligned rather than silently rounding:
-     * a truncated nlb would report io_Actual == io_Length for a partial
-     * transfer, which a filesystem has no way to detect. */
-    ULONG block_mask = unit->block_size - 1;
-    if ((ULONG)(byte_offset & block_mask) != 0) {
-        ioreq->io_Error  = IOERR_BADADDRESS;
-        ioreq->io_Actual = 0;
-        return -5;
-    }
-    if ((byte_length & block_mask) != 0 ||
-        (byte_length != 0 && ioreq->io_Data == NULL)) {
-        ioreq->io_Error  = IOERR_BADLENGTH;
-        ioreq->io_Actual = 0;
-        return -5;
-    }
-
     uint64 start_lba = byte_offset >> unit->block_shift;
-    ULONG nlb        = (byte_length >> unit->block_shift); /* block count */
-    if (nlb == 0) {
-        ioreq->io_Error  = 0;
-        ioreq->io_Actual = 0;
-        return -2; /* nothing to do */
-    }
-    /* CDW12 NLB is a 16-bit zeroes-based field, so 65536 blocks is the
-     * absolute ceiling per command.  The MDTS chunking in dispatch_rw
-     * (2 MiB cap = 4096 blocks at 512 B) keeps real traffic far below
-     * this; reject rather than mask if a future caller bypasses it. */
-    if (nlb > 0x10000UL) {
-        ioreq->io_Error  = IOERR_BADLENGTH;
-        ioreq->io_Actual = 0;
+    ULONG  nlb       = byte_length >> unit->block_shift;
+
+    /* CDW12 NLB is a 16-bit zeroes-based field.  dispatch_rw's chunking
+     * keeps real traffic far below this; reject rather than mask if a
+     * future caller bypasses it. */
+    if (nlb == 0 || nlb > 0x10000UL) {
+        ioreq->io_Error = IOERR_BADLENGTH;
         return -5;
     }
 
-    struct NVMeInflight *inf = &unit->inflight[slot];
-    inf->ioreq    = ioreq;
-    inf->is_write = is_write;
-    inf->use_bounce = FALSE;
-    inf->dma_list   = NULL;
-    inf->bounce_user_buf = NULL;
-    inf->bounce_user_len = 0;
-    inf->suppress_reply  = FALSE;
+    struct NVMeInflight *inf = claim_slot(unit, slot, ioreq, is_write, sync);
+    inf->user_buf = data_virt;
+    inf->length   = byte_length;
 
-    APTR   data_virt = ioreq->io_Data;
     ULONG  prp1_phys, prp2_phys;
     ULONG  page_size = ctrl->page_size;
 
@@ -232,12 +286,6 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
         unit->stats.bounce_hits++;
         inf->use_bounce = TRUE;
-        /* Snapshot the user-buffer destination so Harvest's copy-back
-         * works even if the caller later mutates its IORequest (the
-         * MDTS chunking path in unit_task.c does exactly this). */
-        inf->bounce_user_buf = data_virt;
-        inf->bounce_user_len = byte_length;
-
         /* Exec's CopyMem is the optimised block copy; compat.c's
          * fallback memcpy is a byte loop.  The bounce is ordinary
          * cacheable RAM: after copying in, flush so the controller reads
@@ -304,6 +352,7 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
         ULONG flags = is_write ? DMA_ReadFromRAM : 0;
         ULONG entries = IExec->StartDMA(data_virt, byte_length, flags);
         if (entries == 0) {
+            unit->stats.err_dma++;
             inf->ioreq = NULL;
             ioreq->io_Error = IOERR_ABORTED;
             return -3;
@@ -323,6 +372,7 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
             if (!dma_list) {
                 IExec->EndDMA(data_virt, byte_length, flags);
                 NVME_LEAK_DEC(nvme_leak_dma);
+                unit->stats.err_dma++;
                 inf->ioreq = NULL;
                 ioreq->io_Error = IOERR_ABORTED;
                 return -3;
@@ -416,14 +466,10 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
         }
     }
 
-    /* Assign command ID = (slot + 1) to avoid 0 */
-    UWORD cid = (UWORD)(slot + 1);
-    inf->cmd_id = cid;
-
     /* Build I/O SQE and write with LE byte-swap */
     struct nvme_sqe sqe;
     memset(&sqe, 0, sizeof(sqe));
-    sqe.cdw0    = (is_write ? NVME_CMD_WRITE : NVME_CMD_READ) | ((ULONG)cid << 16);
+    sqe.cdw0    = (is_write ? NVME_CMD_WRITE : NVME_CMD_READ) | ((ULONG)inf->cmd_id << 16);
     sqe.nsid    = unit->nsid;
     sqe.prp1_lo = prp1_phys;
     sqe.prp1_hi = 0;
@@ -439,8 +485,6 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
                        is_write ? "WRITE" : "READ", slot,
                        (ULONG)(start_lba & 0xFFFFFFFF), nlb);
 
-    stamp_submit(inf);
-
     if (is_write) {
         unit->stats.writes++;
         unit->stats.write_bytes += (uint64)byte_length;
@@ -448,24 +492,12 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
         unit->stats.reads++;
         unit->stats.read_bytes  += (uint64)byte_length;
     }
-    unit->stats.inflight_current++;
-    if (unit->stats.inflight_current > unit->stats.inflight_peak)
-        unit->stats.inflight_peak = unit->stats.inflight_current;
 
-    /* Advance the shadow SQ tail.  The caller publishes it via
-     * NVMeIO_RingSQ so that bursts share a single doorbell write. */
-    unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
+    /* The caller publishes the tail via NVMeIO_RingSQ so that bursts
+     * share a single doorbell write. */
+    commit_slot(unit, inf);
 
-    return 0; /* submitted; Harvest will ReplyMsg when done */
-}
-
-LONG NVMeIO_Submit(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                   struct IOStdReq *ioreq, BOOL is_write)
-{
-    LONG rc = NVMeIO_SubmitNoRing(devBase, unit, ioreq, is_write);
-    if (rc == 0)
-        NVMeIO_RingSQ(unit);
-    return rc;
+    return sync ? slot + 1 : 0;
 }
 
 LONG NVMeIO_Flush(struct NVMeBase *devBase, struct NVMeUnit *unit,
@@ -473,42 +505,31 @@ LONG NVMeIO_Flush(struct NVMeBase *devBase, struct NVMeUnit *unit,
 {
     struct ExecIFace *IExec = devBase->IExec;
 
+    if (unit->ctrl->dead) {
+        ioreq->io_Error = TDERR_NotSpecified;
+        return -3;
+    }
+
     LONG slot = find_free_slot(unit);
     if (slot < 0) {
         DPRINTF(IExec, "[nvme.device:io] Flush: no free slot\n");
         return -1;
     }
 
-    UWORD cid = (UWORD)(slot + 1);
-    struct NVMeInflight *inf = &unit->inflight[slot];
-    inf->ioreq           = ioreq;
-    inf->cmd_id          = cid;
-    inf->is_write        = FALSE;
-    inf->use_bounce      = FALSE;
-    inf->dma_list        = NULL;
-    inf->bounce_user_buf = NULL;
-    inf->bounce_user_len = 0;
-    inf->suppress_reply  = FALSE;
+    struct NVMeInflight *inf = claim_slot(unit, slot, ioreq, FALSE, FALSE);
 
     struct nvme_sqe sqe_flush;
     memset(&sqe_flush, 0, sizeof(sqe_flush));
-    sqe_flush.cdw0 = NVME_CMD_FLUSH | ((ULONG)cid << 16);
+    sqe_flush.cdw0 = NVME_CMD_FLUSH | ((ULONG)inf->cmd_id << 16);
     sqe_flush.nsid = unit->nsid;
 
     place_sqe(unit, &sqe_flush);
 
-    DPRINTF(IExec, "[nvme.device:io] Flush: slot=%ld cid=%u tail=%u\n",
-            slot, cid, unit->io_sq_tail);
+    DPRINTF(IExec, "[nvme.device:io] Flush: slot=%ld tail=%u\n",
+            slot, unit->io_sq_tail);
 
-    stamp_submit(inf);
     unit->stats.flushes++;
-    unit->stats.inflight_current++;
-    if (unit->stats.inflight_current > unit->stats.inflight_peak)
-        unit->stats.inflight_peak = unit->stats.inflight_current;
-
-    unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
-    /* Flush is a control command — the caller expects it on the wire
-     * immediately. */
+    commit_slot(unit, inf);
     NVMeIO_RingSQ(unit);
     return 0;
 }
@@ -521,6 +542,12 @@ BOOL NVMeIO_AnySlotFree(struct NVMeUnit *unit, APTR unused)
 {
     (void)unused;
     return find_free_slot(unit) >= 0;
+}
+
+BOOL NVMeIO_NoneInflight(struct NVMeUnit *unit, APTR unused)
+{
+    (void)unused;
+    return !any_inflight(unit);
 }
 
 BOOL NVMeIO_SlotDone(struct NVMeUnit *unit, APTR slot_as_ptr)
@@ -567,128 +594,183 @@ ULONG NVMeIO_Sleep(struct NVMeBase *devBase, struct NVMeUnit *unit,
     return sig;
 }
 
-BOOL NVMeIO_WaitUntil(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                      NVMeIO_Pred pred, APTR arg, ULONG timeout_secs)
+void NVMeIO_WaitUntil(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                      NVMeIO_Pred pred, APTR arg)
 {
     struct NVMeController *ctrl = unit->ctrl;
-    uint64 deadline = nvme_read_tbr() + nvme_secs_to_ticks(timeout_secs);
 
+    /* Whatever we wait for may still be batched behind the doorbell. */
+    NVMeIO_RingSQ(unit);
+
+    /* No deadline of its own: the watchdog ends every command, by abort or
+     * by controller reset, so each predicate comes true in bounded time. */
     for (;;) {
         NVMeIO_Harvest(devBase, unit);
         if (pred(unit, arg))
-            return TRUE;
-        if (nvme_read_tbr() >= deadline)
-            return FALSE;
+            return;
+        NVMeIO_Watchdog(devBase, unit);
+        if (pred(unit, arg))
+            return;
 
         /* Unmask before sleeping so a completion can wake us; the ISR
          * re-masks when it claims.  In polling mode the timer tick does
-         * the waking; in IRQ mode the tick is only a deadline guard. */
+         * the waking; in IRQ mode the tick only drives the watchdog. */
         if (ctrl->irq_installed)
             nvme_w32(ctrl->iobase + NVME_REG_INTMC, 1);
         NVMeIO_Sleep(devBase, unit, 0,
-                     ctrl->irq_installed ? 100000u : NVME_POLL_TICK_US);
+                     ctrl->irq_installed ? NVME_WATCHDOG_TICK_US : NVME_POLL_TICK_US);
     }
 }
 
-void NVMeIO_TimeoutSlot(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                        LONG slot)
+/* The controller was reset: whatever we had in flight is gone, and so are
+ * our queues.  Fail the requests, then create the queues again. */
+static void rebuild_queues(struct NVMeBase *devBase, struct NVMeUnit *unit)
 {
-    struct ExecIFace    *IExec = devBase->IExec;
-    struct NVMeInflight *inf   = &unit->inflight[slot];
+    struct NVMeController *ctrl  = unit->ctrl;
+    ULONG                  epoch = ctrl->reset_epoch;
 
-    DPRINTF(IExec, "[nvme.device:io] slot %ld cid %u timed out — parking\n",
-            slot, inf->cmd_id);
+    unit->io_cq_isr_pos = NVME_ISR_POS_NONE;
 
-    release_direct_dma(IExec, inf);
-    inf->suppress_reply = FALSE;
-    inf->ioreq          = NULL;
-    inf->zombie         = TRUE;
-    unit->zombies++;
-    if (unit->stats.inflight_current > 0)
-        unit->stats.inflight_current--;
-    unit->stats.err_timeout++;
+    /* NVMe_ResetController raised the epoch only after it had stopped all
+     * DMA, so the buffers can go back to their owners now. */
+    for (LONG i = 0; i < NVME_MAX_INFLIGHT; i++) {
+        if (unit->inflight[i].ioreq) {
+            unit->stats.err_abort++;
+            finish_slot(devBase, unit, i, TDERR_NotSpecified);
+        }
+    }
 
-    /* Best effort; the slot stays parked until its CQE arrives either way. */
-    NVMe_AbortCmd(unit->ctrl, unit->queue_id, inf->cmd_id);
+    if (ctrl->dead) {
+        unit->epoch = epoch;
+        return;
+    }
+
+    memset(unit->io_sq.virt, 0, unit->io_sq.size);
+    memset(unit->io_cq.virt, 0, unit->io_cq.size);
+    NVMe_DmaFlush(&unit->io_sq, 0, unit->io_sq.size);
+    NVMe_DmaFlush(&unit->io_cq, 0, unit->io_cq.size);
+    unit->io_sq_tail  = 0;
+    unit->io_sq_rung  = 0;
+    unit->io_cq_head  = 0;
+    unit->io_cq_phase = 1;
+
+    if (!NVMe_CreateIOCQ(ctrl, unit) || !NVMe_CreateIOSQ(ctrl, unit)) {
+        /* Counts towards NVME_MAX_RESETS, so this ends. */
+        NVMe_ResetController(ctrl, epoch, "cannot re-create an I/O queue");
+        return;
+    }
+
+    unit->io_cq_isr_pos = (1u << 16) | 0u;
+    unit->epoch         = epoch;
 }
 
-void NVMeIO_CheckTimeouts(struct NVMeBase *devBase, struct NVMeUnit *unit)
+/* Aborting, resetting and re-creating queues all poll, for seconds if the
+ * controller is in a bad way: do that at priority 0, not at our usual one,
+ * so the system stays usable.  Returns the priority to restore. */
+static BYTE recovery_pri(struct ExecIFace *IExec)
 {
-    struct ExecIFace *IExec  = devBase->IExec;
-    uint64            now    = nvme_read_tbr();
-    uint64            budget = nvme_secs_to_ticks(NVME_IO_TIMEOUT_SECS);
+    return IExec->SetTaskPri(IExec->FindTask(NULL), 0);
+}
+
+/* Look for commands that never completed and for a controller that has
+ * failed.  Returns the reason to reset it, or NULL. */
+static const char *check_inflight(struct NVMeBase *devBase, struct NVMeUnit *unit)
+{
+    struct NVMeController *ctrl  = unit->ctrl;
+    struct ExecIFace      *IExec = devBase->IExec;
+
+    ULONG csts = nvme_r32(ctrl->iobase + NVME_REG_CSTS);
+    if (csts == 0xFFFFFFFFu)
+        return "it does not answer (all ones)";
+    if (csts & NVME_CSTS_CFS)
+        return "it reports a fatal error (CSTS.CFS)";
+    if (!(csts & NVME_CSTS_RDY))
+        return "it is no longer ready";
 
     for (LONG i = 0; i < NVME_MAX_INFLIGHT; i++) {
         struct NVMeInflight *inf = &unit->inflight[i];
-        if (!inf->ioreq || inf->suppress_reply)
-            continue;   /* free, zombie, or owned by a synchronous waiter */
-        if (now - submit_ticks(inf) < budget)
+        if (!inf->ioreq)
             continue;
-        struct IOStdReq *req = inf->ioreq;
-        NVMeIO_TimeoutSlot(devBase, unit, i);
-        req->io_Error  = IOERR_ABORTED;
-        req->io_Actual = 0;
-        IExec->ReplyMsg((struct Message *)req);
+        if (inf->abort_sent) {
+            if (nvme_read_tbr() - inf->abort_ticks >=
+                nvme_secs_to_ticks(NVME_ABORT_GRACE_SECS))
+                return "a command timed out and could not be aborted";
+            continue;
+        }
+        if (nvme_read_tbr() - submit_ticks(inf) <
+            nvme_secs_to_ticks(NVME_IO_TIMEOUT_SECS))
+            continue;
+
+        IExec->DebugPrintF("[%s] unit %lu: %s timed out after %lu s - aborting it\n",
+                           DEVNAME, unit->unit_num,
+                           inf->is_write ? "write" : "command",
+                           (ULONG)NVME_IO_TIMEOUT_SECS);
+        unit->stats.err_timeout++;
+        inf->abort_sent = TRUE;
+        BYTE pri = recovery_pri(IExec);
+        (void)NVMe_AbortCmd(ctrl, unit->queue_id, inf->cmd_id);
+        IExec->SetTaskPri(IExec->FindTask(NULL), pri);
+        inf->abort_ticks = nvme_read_tbr();
+        if (ctrl->admin_dead)
+            return "a command and its Abort timed out";
     }
+    return NULL;
 }
 
-UWORD NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
-                           struct IOStdReq *ioreq, struct nvme_sqe *sqe)
+void NVMeIO_Watchdog(struct NVMeBase *devBase, struct NVMeUnit *unit)
+{
+    struct NVMeController *ctrl  = unit->ctrl;
+    struct ExecIFace      *IExec = devBase->IExec;
+
+    if (ctrl->admin_dead && !ctrl->dead)
+        NVMe_DrainAdminCQ(ctrl);
+
+    const char *why = NULL;
+    if (unit->epoch == ctrl->reset_epoch) {
+        /* At most twice a second: this runs on every pass of the loop. */
+        uint64 now = nvme_read_tbr();
+        if (now - unit->last_check < nvme_secs_to_ticks(1) / 2)
+            return;
+        unit->last_check = now;
+        if (ctrl->dead || !any_inflight(unit))
+            return;
+        why = check_inflight(devBase, unit);
+        if (!why && unit->epoch == ctrl->reset_epoch)
+            return;
+    }
+
+    BYTE pri = recovery_pri(IExec);
+    if (why)
+        NVMe_ResetController(ctrl, unit->epoch, why);
+    while (unit->epoch != ctrl->reset_epoch)
+        rebuild_queues(devBase, unit);
+    IExec->SetTaskPri(IExec->FindTask(NULL), pri);
+}
+
+LONG NVMeIO_SubmitAndWait(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                          struct IOStdReq *ioreq, struct nvme_sqe *sqe)
 {
     struct ExecIFace *IExec = devBase->IExec;
 
-    LONG slot = find_free_slot(unit);
-    if (slot < 0) {
-        /* Pipeline full — publish anything batched so it can complete,
-         * then wait for a slot. */
-        NVMeIO_RingSQ(unit);
-        if (!NVMeIO_WaitUntil(devBase, unit, NVMeIO_AnySlotFree, NULL,
-                              NVME_IO_TIMEOUT_SECS)) {
-            DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: no free slot\n");
-            return 0xFFFEu;
-        }
-        slot = find_free_slot(unit);
-    }
+    NVMeIO_WaitUntil(devBase, unit, NVMeIO_AnySlotFree, NULL);
+    if (unit->ctrl->dead)
+        return TDERR_NotSpecified;
 
-    UWORD cid = (UWORD)(slot + 1);
-    struct NVMeInflight *inf = &unit->inflight[slot];
-    inf->ioreq           = ioreq;
-    inf->cmd_id          = cid;
-    inf->is_write        = FALSE;
-    inf->use_bounce      = FALSE;
-    inf->dma_list        = NULL;
-    inf->bounce_user_buf = NULL;
-    inf->bounce_user_len = 0;
-    inf->suppress_reply  = TRUE;  /* caller will reply after translating status */
+    LONG slot = find_free_slot(unit);
+    struct NVMeInflight *inf = claim_slot(unit, slot, ioreq, FALSE, TRUE);
 
     /* Embed the CID in cdw0[31:16] without disturbing the caller-supplied
      * opcode and fuse/PSDT bits in the low half. */
-    sqe->cdw0 = (sqe->cdw0 & 0x0000FFFFu) | ((ULONG)cid << 16);
+    sqe->cdw0 = (sqe->cdw0 & 0x0000FFFFu) | ((ULONG)inf->cmd_id << 16);
 
     place_sqe(unit, sqe);
 
-    DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: slot=%ld cid=%u opcode=0x%02lx tail=%u\n",
-            slot, cid, (ULONG)(sqe->cdw0 & 0xFFu), unit->io_sq_tail);
+    DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: slot=%ld opcode=0x%02lx tail=%u\n",
+            slot, (ULONG)(sqe->cdw0 & 0xFFu), unit->io_sq_tail);
 
-    stamp_submit(inf);
-    unit->stats.inflight_current++;
-    if (unit->stats.inflight_current > unit->stats.inflight_peak)
-        unit->stats.inflight_peak = unit->stats.inflight_current;
-
-    unit->io_sq_tail = (unit->io_sq_tail + 1) % unit->queue_depth;
-    NVMeIO_RingSQ(unit);
-
-    /* Wait until Harvest releases our slot (it clears ioreq
-     * unconditionally after processing; suppress_reply just stops the
-     * ReplyMsg).  The translated status is in ioreq->io_Error. */
-    if (NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot,
-                         NVME_IO_TIMEOUT_SECS))
-        return (ioreq->io_Error == 0) ? 0u : 0xFF00u;
-
-    DPRINTF(IExec, "[nvme.device:io] SubmitAndWait: timeout (cid=%u slot=%ld)\n",
-            cid, slot);
-    NVMeIO_TimeoutSlot(devBase, unit, slot);
-    return 0xFFFDu;
+    commit_slot(unit, inf);
+    NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot);
+    return inf->result;
 }
 
 /* ISR counters — declared in nvme_irq.c */
@@ -706,6 +788,9 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
     ULONG  harvested  = 0;
     BOOL   head_moved = FALSE;
 
+    if (!queues_live(unit))
+        return;   /* NVMeIO_Watchdog fails what was in flight */
+
     while (1) {
         ULONG  off   = (ULONG)unit->io_cq_head * NVME_CQE_SIZE;
         UBYTE *entry = cq_base + off;
@@ -719,14 +804,14 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
         if (NVME_CQE_PHASE(status_le) != unit->io_cq_phase)
             break;
 
+        nvme_rmb();   /* the data only after the phase bit announcing it */
         UWORD status = status_le;
 
-        /* Advance CQ head; publish (phase,head) atomically for the ISR.
-         * The doorbell itself is written once after the loop. */
+        /* Advance CQ head.  The doorbell, and the ISR's view of the
+         * position, follow once after the loop. */
         unit->io_cq_head = (unit->io_cq_head + 1) % unit->queue_depth;
         if (unit->io_cq_head == 0)
             unit->io_cq_phase ^= 1;
-        unit->io_cq_isr_pos = ((ULONG)unit->io_cq_phase << 16) | unit->io_cq_head;
         head_moved = TRUE;
 
         /* Find inflight slot by cid (cid = slot + 1) */
@@ -738,21 +823,18 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
 
         struct NVMeInflight *inf = &unit->inflight[slot];
 
-        if (inf->zombie) {
-            /* The completion of a command that timed out earlier.  Its
-             * IORequest is long gone; just give the slot back. */
-            DPRINTF(IExec, "[nvme.device:io] Harvest: zombie slot %ld released"
-                           " (status=0x%04x)\n", slot, status);
-            inf->zombie = FALSE;
-            if (unit->zombies > 0) unit->zombies--;
-            continue;
-        }
         if (!inf->ioreq) {
             DPRINTF(IExec, "[nvme.device:io] Harvest: unmatched cid %u\n", cid);
             continue;
         }
 
-        struct IOStdReq *req = inf->ioreq;
+#ifdef DEBUG
+        if (unit->fault_lose) {
+            /* Regression test: this completion never arrived. */
+            unit->fault_lose = FALSE;
+            continue;
+        }
+#endif
 
         harvested++;
         DPRINTF(IExec, "[nvme.device:io] Harvest: slot=%ld cid=%u status=0x%04x phase=%u head=%u\n",
@@ -763,14 +845,11 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
          * completion path agrees on what each NVMe error becomes. */
         LONG ioerr = NVMe_StatusToIOErr(status);
         if (ioerr == 0) {
-            req->io_Error  = 0;
-            req->io_Actual = req->io_Length;
+            ctrl->resets_in_row = 0;
         } else {
             DPRINTF(IExec, "[nvme.device:io] Harvest: %s (status=0x%04x)"
                     " for slot %ld -> io_Error=%ld\n",
                     NVMe_StatusDescribe(status), status, slot, ioerr);
-            req->io_Error  = ioerr;
-            req->io_Actual = 0;
             if (ioerr == IOERR_ABORTED)          unit->stats.err_abort++;
             else                                  unit->stats.err_status++;
         }
@@ -786,34 +865,8 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
                     unit->stats.max_io_ticks = elapsed;
             }
         }
-        if (unit->stats.inflight_current > 0)
-            unit->stats.inflight_current--;
 
-        /* Clean up DMA / bounce — only copy back on a clean read.  The
-         * copy-back uses the Submit-time snapshot so a caller that has
-         * since mutated its IORequest (the MDTS chunking path does
-         * this) still targets the correct bytes. */
-        if (inf->use_bounce) {
-            if (!inf->is_write && ioerr == 0 && inf->bounce_user_buf) {
-                struct NVMeDmaBuf *bb = &unit->bounce[slot];
-                /* Drop stale lines before reading the controller's data. */
-                NVMe_DmaFlush(bb, 0, inf->bounce_user_len);
-                IExec->CopyMem(bb->virt, inf->bounce_user_buf,
-                               inf->bounce_user_len);
-            }
-        } else {
-            release_direct_dma(IExec, inf);
-        }
-
-        /* If suppress_reply is set, a synchronous caller inside the
-         * unit task (NVMeIO_SubmitAndWait) is waiting on this slot and
-         * will reply the IORequest once it has translated the NVMe
-         * status into SCSI response fields.  Otherwise reply here. */
-        BOOL was_suppressed = inf->suppress_reply;
-        inf->suppress_reply = FALSE;
-        inf->ioreq = NULL; /* free slot */
-        if (!was_suppressed)
-            IExec->ReplyMsg((struct Message *)req);
+        finish_slot(devBase, unit, slot, ioerr);
     }
 
     /* One CQ-head doorbell per drain (each is a sync-fenced MMIO write). */
@@ -821,6 +874,11 @@ void NVMeIO_Harvest(struct NVMeBase *devBase, struct NVMeUnit *unit)
         NVME_W32_DB(ctrl->pciDevice, base,
                     NVME_CQ_HEAD_DB(unit->queue_id, ctrl->cap_dstrd),
                     unit->io_cq_head);
+    /* Only now: published before the doorbell, an interrupt in between
+     * would find the line asserted and nothing pending, and a shared
+     * level-triggered line that nobody claims is an interrupt storm. */
+    if (head_moved)
+        unit->io_cq_isr_pos = ((ULONG)unit->io_cq_phase << 16) | unit->io_cq_head;
 
     if (harvested > 0) {
         DPRINTF(IExec, "[nvme.device:io] Harvest: reaped %lu CQEs (ISR: total=%lu claimed=%lu not_ours=%lu)\n",

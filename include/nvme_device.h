@@ -37,12 +37,12 @@ struct NVMeInflight {
     UWORD            cmd_id;        /* NVMe command ID assigned to this slot */
     BOOL             is_write;      /* TRUE = write (for bounce copy-back) */
 
-    /* A command that timed out has had its IORequest replied, but the
-     * controller still owns the CID.  The slot stays reserved ("zombie")
-     * until its CQE finally arrives — Harvest clears the flag — so a
-     * late completion can never be matched to a new request that
-     * happened to take the same slot. */
-    BOOL             zombie;
+    /* A command that exceeded NVME_IO_TIMEOUT_SECS has had an Admin
+     * Abort issued for it, but the controller still owns it: neither the
+     * IORequest nor its DMA pin is released until the CQE arrives or the
+     * controller has been reset (NVMeIO_Watchdog). */
+    BOOL             abort_sent;
+    uint64           abort_ticks;
 
     /* Direct-DMA path state.  `dma_list` points at the slot's
      * pre-allocated DMAEntry pool (NVMeUnit.dma_entry_pool[slot]) once
@@ -55,21 +55,16 @@ struct NVMeInflight {
     ULONG            dma_entries;
     ULONG            dma_flags;     /* DMA direction flags for EndDMA */
 
-    /* Bounce-path state — `use_bounce` gates the copy-back in Harvest.
-     * `bounce_user_buf` / `bounce_user_len` snapshot the destination
-     * at Submit time, so that Harvest can copy back correctly even if
-     * the caller has mutated its IORequest (e.g. the MDTS-chunked path
-     * in unit_task.c temporarily overwrites io_Data / io_Length). */
+    /* Bounce-path state — `use_bounce` gates the copy-back in Harvest. */
     BOOL             use_bounce;
-    APTR             bounce_user_buf;
-    ULONG            bounce_user_len;
+    APTR             user_buf;      /* caller's buffer for this command */
+    ULONG            length;        /* bytes this command transfers */
 
-    /* When TRUE, Harvest must NOT ReplyMsg the IORequest — a synchronous
-     * caller inside the unit task (e.g. NVMeIO_SubmitAndWait used by the
-     * SCSI SYNCHRONIZE CACHE / UNMAP handlers) is waiting on the slot
-     * itself and will take care of the reply.  Harvest still does
-     * status translation, stats bookkeeping, and slot release. */
-    BOOL             suppress_reply;
+    /* TRUE: a caller inside the unit task waits for this slot itself.
+     * Harvest then leaves the IORequest alone and stores the translated
+     * status in `result`, valid until the task submits again. */
+    BOOL             sync;
+    LONG             result;
 
     /* For latency tracking — time-base snapshot taken at Submit time,
      * consumed at Harvest. */
@@ -106,6 +101,7 @@ struct NVMeUnit {
     struct NVMeDmaBuf io_sq;        /* controller reads (DMA_ReadFromRAM) */
     struct NVMeDmaBuf io_cq;        /* controller writes (flags 0) */
     UWORD            io_sq_tail;    /* next slot to write */
+    UWORD            io_sq_rung;    /* tail value last written to the doorbell */
     UWORD            io_cq_head;    /* next slot to read */
     UBYTE            io_cq_phase;   /* expected phase bit */
     UWORD            queue_depth;   /* number of entries (NVME_IO_QUEUE_DEPTH) */
@@ -118,25 +114,20 @@ struct NVMeUnit {
      * aligned 32-bit store is atomic, so the ISR reads only this. */
     volatile ULONG   io_cq_isr_pos;
 
-    /* Unit task.  `task` and `task_shutdown` are touched by two tasks
-     * at a time (parent + unit task); `volatile` stops the compiler
-     * from caching them across the Forbid/Permit or Wait calls used to
-     * synchronise. */
+    /* The controller-reset generation these queues were created in.  When
+     * it differs from ctrl->reset_epoch the queues no longer exist on the
+     * controller; only the unit task rebuilds them (NVMeIO_Watchdog). */
+    ULONG            epoch;
+    uint64           last_check;     /* time base of the last watchdog look */
+
+    /* Unit task, started at the first open and never stopped: it is what
+     * guarantees that memory the controller may write to stays ours. */
     struct Task     *volatile task;
     struct MsgPort  *io_port;
     ULONG            io_port_mask;
     ULONG            io_signal_mask; /* ISR signals this bit to wake task */
     struct Task     *io_wait_task;   /* = task once started; ISR checks this */
-    volatile BOOL    task_shutdown;
     char             task_name[32];  /* CreateTask keeps the pointer; must outlive Start */
-
-    /* Shutdown handshake: parent AllocSignals a bit in its own task,
-     * hands the mask + task pointer to the unit task, then Wait()s on
-     * the mask.  Unit task Signal()s the parent immediately before
-     * clearing unit->task.  Replaces the original Forbid/Permit busy-
-     * wait, which did not yield CPU to same-priority tasks. */
-    struct Task     *shutdown_ack_task;
-    ULONG            shutdown_ack_mask;
 
     /* timer.device, opened by the unit task.  One TR_ADDREQUEST is ever
      * outstanding (timer_pending); it serves as the polling-mode CQ tick
@@ -151,7 +142,6 @@ struct NVMeUnit {
 
     /* I/O pipeline (NVME_MAX_INFLIGHT inflight slots) */
     struct NVMeInflight inflight[NVME_MAX_INFLIGHT];
-    ULONG            zombies;        /* slots parked after a timeout */
 
     /* Pre-allocated bounce buffers (one per inflight slot, NVME_BOUNCE_SIZE
      * each).  Cacheable: the write side flushes after CopyMem-in, the
@@ -181,9 +171,14 @@ struct NVMeUnit {
      * (the unit task is single-threaded against this buffer). */
     struct NVMeDmaBuf dsm;
 
-    /* Held change-notification requests (must NOT be replied to until removed) */
-    struct IOStdReq *changeint_req;
-    struct IOStdReq *remove_req;       /* held TD_REMOVE request */
+    /* Held TD_ADDCHANGEINT / TD_REMOVE requests, linked through their
+     * message nodes; any number of clients.  Changed under Forbid. */
+    struct MinList   held;
+
+#ifdef DEBUG
+    volatile BOOL    fault_lose;     /* NSCMD_NVME_TESTFAULT: drop one CQE */
+    volatile BOOL    fault_disable;  /* same: clear CC.EN after the next doorbell */
+#endif
 
     /* Per-unit live statistics — updated in the hot paths. */
     struct NVMeUnitStats stats;
@@ -223,6 +218,8 @@ struct NVMeController {
     ULONG                    page_size;     /* host page size */
     ULONG                    max_transfer_bytes;  /* MDTS-derived cap */
     UWORD                    io_queue_depth; /* min(NVME_IO_QUEUE_DEPTH, MQES+1) */
+    ULONG                    mpsmin;        /* CAP.MPSMIN, programmed into CC.MPS */
+    uint64                   ready_ticks;   /* CSTS.RDY wait budget, from CAP.TO */
     ULONG                    io_queues_avail; /* I/O queue pairs granted by Set Features 0x07 */
 
     /* Admin SQ/CQ pair (one per controller). */
@@ -233,7 +230,13 @@ struct NVMeController {
     UBYTE                    admin_cq_phase;
     UWORD                    next_cmd_id;
     volatile ULONG           admin_cq_isr_pos;  /* (phase << 16 | head) for the ISR */
-    BOOL                     admin_dead;    /* an admin command timed out: stop issuing Aborts */
+    volatile BOOL            admin_dead;    /* an admin command timed out: issue no more
+                                             * until its CQE turns up or a reset */
+
+    /* Recovery (NVMe_ResetController), changed under io_lock. */
+    volatile ULONG           reset_epoch;   /* +1 per reset; see NVMeUnit.epoch */
+    volatile BOOL            dead;          /* given up: every transfer fails */
+    ULONG                    resets_in_row; /* since the last good completion */
 
     /* Shared 4 KiB Identify / Get Log Page scratch buffer. */
     struct NVMeDmaBuf        identify;
@@ -295,6 +298,9 @@ struct NVMeBase {
     struct UtilityIFace     *IUtility;
     BPTR                     dev_SegList;
 
+    /* Serialises Open and Close: starting a unit task Waits. */
+    struct SignalSemaphore   open_lock;
+
     /* Per-physical-controller state. */
     struct NVMeController    controllers[NVME_MAX_CONTROLLERS];
     ULONG                    num_controllers;
@@ -326,6 +332,8 @@ BPTR                 _manager_Expunge(struct DeviceManagerInterface *Self);
 BPTR                 _manager_Close(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq);
 void                 _manager_BeginIO(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq);
 LONG                 _manager_AbortIO(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq);
+/* Reply every held change-notification request (BeginIO.c). */
+void                 NVMe_ReleaseHeld(struct NVMeBase *devBase, struct NVMeUnit *unit);
 ULONG                _manager_Obtain(struct DeviceManagerInterface *Self);
 ULONG                _manager_Release(struct DeviceManagerInterface *Self);
 
@@ -378,6 +386,17 @@ static inline void nvme_w32(ULONG addr, ULONG val)
 #define NVME_W32(base, dev, off, v)  nvme_w32((base) + (off), (v))
 #define NVME_W32_DB(pciDev, base, off, v) \
     nvme_w32((base) + (off), (v))
+
+/* A completion entry is read in two steps (phase, then the rest, then the
+ * data it announces); loads are not ordered without a barrier.  `sync`
+ * rather than lwsync, which the e500v2 (A1222) does not implement. */
+static inline void nvme_rmb(void)
+{
+    __asm__ volatile ("sync" : : : "memory");
+}
+
+/* A CQ position the ISR never matches: the ring is being rebuilt. */
+#define NVME_ISR_POS_NONE  0xFFFFFFFFu
 
 /* Deadline helper: ticks for `secs` seconds of the time base. */
 static inline uint64 nvme_secs_to_ticks(ULONG secs)

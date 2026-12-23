@@ -136,7 +136,8 @@ static void build_attrs_from_nvme(struct ATASmartAttr *out,
     if (ctrl->smart_cache.valid) {
         struct NVMeSMARTCache *v = &ctrl->smart_cache;
         int temp_c = (int)v->temp_k - 273;
-        if (temp_c < 0) temp_c = 0;
+        if (temp_c < 0)   temp_c = 0;
+        if (temp_c > 255) temp_c = 255;
 
         /* Power-On Hours — prefail, always online. */
         out[n] = (struct ATASmartAttr){0};
@@ -189,7 +190,12 @@ static void build_attrs_from_nvme(struct ATASmartAttr *out,
         out[n] = (struct ATASmartAttr){0};
         out[n].id       = ATA_ATTR_SPARE_PCT;
         set_le16(&out[n].flags_lo, ATA_FLAG_PREFAIL | ATA_FLAG_ONLINE);
-        out[n].current  = clamp_normalised(v->spare_pct ? v->spare_pct : 100);
+        /* 0 % with no threshold and no spare warning (critical warning
+         * bit 0) means the drive does not report it; anything else is a
+         * drive that has run out. */
+        BOOL spare_unknown = v->spare_pct == 0 && v->spare_threshold == 0 &&
+                             (v->critical_warning & 1) == 0;
+        out[n].current  = clamp_normalised(spare_unknown ? 100 : v->spare_pct);
         out[n].worst    = out[n].current;
         out[n].raw[0]   = v->spare_pct;
         out[n].raw[1]   = v->spare_threshold;
@@ -332,7 +338,6 @@ void NVMe_SCSI_HandleATAPassthrough(struct NVMeBase *devBase,
             buf[off + 11] = a->reserved;
         }
         buf[510] = 0xC0;  /* offline data collection: never, no error */
-        /* Byte 511 is the checksum — most readers skip it; leave 0. */
     } else {
         /* SMART_READ_THRESHOLDS: 12-byte entries at offset 2,
          * [id][threshold][10 × reserved]. */
@@ -345,6 +350,12 @@ void NVMe_SCSI_HandleATAPassthrough(struct NVMeBase *devBase,
             /* bytes 2-11: zero — already memset */
         }
     }
+
+    /* Byte 511: the 512 bytes sum to 0 modulo 256. */
+    UBYTE sum = 0;
+    for (ULONG i = 0; i < 511; i++)
+        sum = (UBYTE)(sum + buf[i]);
+    buf[511] = (UBYTE)(0u - sum);
 
     scsi->scsi_Actual   = 512;
     scsi->scsi_Status   = 0;       /* GOOD */

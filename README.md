@@ -2,7 +2,7 @@
 
 A native AmigaOS 4.1 Final Edition block-device driver for NVMe SSDs on PCIe — partition, format, mount, and boot from NVMe namespaces.
 
-**Status:** Beta (v1.70) — validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
+**Status:** Beta (v1.71) — validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
 
 > ⚠️ **Beta — actively under development.** Expect bugs and rough
 > edges; do not rely on it for anything important. Use at your own
@@ -291,6 +291,10 @@ model:
 
 Recent milestones:
 
+- **1.71** — formatting above 4 GiB no longer overwrites data 4 GiB lower;
+  hung commands are aborted and the controller reset and recovered; any
+  number of `TD_ADDCHANGEINT` clients; unit tasks stay running; 68k jump
+  table; stricter transfer and SCSI checks; new `regress_nvme` test
 - **1.70** — full code review against the SDK autodocs and the ExecSG
   kernel: device-shared memory kept coherent by explicit cache
   maintenance (the old "pinned means cache-inhibited" assumption was

@@ -1,6 +1,6 @@
 #
 # NVMe Device Driver Install install.py
-# $VER: NVMe Device Driver Install 1.70 (03.09.2026)
+# $VER: NVMe Device Driver Install 1.71 (23.12.2026)
 # Auto-generated from the fixture module -- BUT carries a manual hotfix:
 # the destination-page and install-page handlers are wrapped in try/except
 # so a real-installer GetUIAttr/AddPackage failure can no longer close the

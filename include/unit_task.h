@@ -15,21 +15,16 @@
  * task confirms it has its resources before returning.  This lets
  * Open() return a guaranteed-usable unit.
  *
- * Shutdown is symmetric: the parent sets task_shutdown + raises
- * SIGBREAKF_CTRL_C, then busy-waits until the task clears unit->task
- * back to NULL (Delay() is dos.library and is unavailable in driver
- * context).
+ * There is no shutdown.  The controller writes to the unit's rings and
+ * buffers on its own schedule, so the only safe time to give them back is
+ * never; and a Kickstart driver's tasks have nowhere to go anyway.
  */
 
 #include "nvme_device.h"
 
-/* Spawn the unit's I/O task.  Allocates per-slot bounce buffers and
+/* Spawn the unit's I/O task (once, at the first open; under open_lock).  Allocates per-slot bounce buffers and
  * PRP list pages, starts the task, and blocks until it signals ready.
  * Returns TRUE on success; caller should reply IOERR_OPENFAIL on FALSE. */
 BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit);
-
-/* Request the unit task exit, wait for it to clear unit->task, then
- * free per-slot bounce buffers and PRP list pages. */
-void UnitTask_Shutdown(struct NVMeBase *devBase, struct NVMeUnit *unit);
 
 #endif /* UNIT_TASK_H */

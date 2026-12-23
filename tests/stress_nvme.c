@@ -180,8 +180,10 @@ int main(int argc, char *argv[])
     }
 
     /* ------------------------------------------------------------ */
-    /* Mixed interleave: even = write, odd = read of round-0 data    */
+    /* Mixed interleave: even = write, odd = read of what the rounds */
+    /* left at the round-0 offsets (every 4th round rewrites them)   */
     /* ------------------------------------------------------------ */
+    ULONG base_seed = (rounds > 0 ? (rounds - 1) & ~3u : 0) * NREQS;
     {
         ULONG err = 0, busy = 0, vbad = 0;
         for (int i = 0; i < NREQS; i++) {
@@ -204,7 +206,7 @@ int main(int argc, char *argv[])
             if (req[i]->io_Error == IOERR_UNITBUSY) busy++;
             else if (req[i]->io_Error != 0) err++;
             else if ((i & 1) &&
-                     check_pattern(buf[i], REQ_BYTES, 0 * NREQS + i) >= 0)
+                     check_pattern(buf[i], REQ_BYTES, base_seed + i) >= 0)
                 vbad++;
         }
         report(err == 0 && busy == 0 && vbad == 0,
@@ -248,7 +250,7 @@ int main(int argc, char *argv[])
         req[0]->io_Offset  = BASE_OFF;
         LONG rc = IExec->DoIO((struct IORequest *)req[0]);
         report(rc == 0 &&
-               check_pattern(buf[0], REQ_BYTES, 0) < 0,
+               check_pattern(buf[0], REQ_BYTES, base_seed) < 0,
                "Post-abort read + verify");
     }
 

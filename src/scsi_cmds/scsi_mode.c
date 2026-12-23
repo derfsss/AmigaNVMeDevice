@@ -79,8 +79,13 @@ void NVMe_SCSI_HandleModeSense(struct NVMeBase *devBase,
     ULONG alloc_len  = is10 ? (((ULONG)cdb[7] << 8) | cdb[8])
                             : (ULONG)cdb[4];
 
-    if (!scsi->scsi_Data || scsi->scsi_Length < alloc_len) {
+    /* The allocation length is an upper bound, not a promise: a caller
+     * with a smaller buffer gets a truncated response. */
+    if (alloc_len > scsi->scsi_Length)
+        alloc_len = scsi->scsi_Length;
+    if (!scsi->scsi_Data) {
         scsi->scsi_Status = 2;
+        NVMe_SCSI_FillSense(scsi, NVME_SSK_ILLEGAL_REQUEST, 0x24, 0x00);
         ioreq->io_Error = HFERR_BadStatus;
         return;
     }

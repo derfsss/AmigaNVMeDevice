@@ -2,14 +2,13 @@
  * Expunge.c — driver-manager Expunge vector (_manager_Expunge).
  *
  * Called when exec tries to reclaim the library's memory.  If OpenCnt
- * is non-zero we set LIBF_DELEXP and return 0 so the caller defers.
- * Once all opens have released we walk every controller and unit,
+ * is non-zero, or any unit was ever opened (its task runs for good, see
+ * Close.c), we set LIBF_DELEXP and return 0 so the caller defers.
+ * Otherwise we walk every controller and unit,
  * freeing resources in strict reverse-allocation order:
  *
  *   Denounce every announced unit from mounter.library
  *   Remove the reset callback
- *   For each unit:
- *       Shutdown unit task (frees bounce/PRP pages, message port, timer)
  *   For each controller:
  *       RemoveNVMeInterrupt, CleanupNVMe (CC.SHN + free admin rings)
  *   For each unit:
@@ -24,7 +23,6 @@
 #include "nvme_device.h"
 #include "nvme_init.h"
 #include "nvme_irq.h"
-#include "unit_task.h"
 #include <exec/exec.h>
 #include <interfaces/mounter.h>
 #include <libraries/mounter.h>
@@ -60,7 +58,11 @@ BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
     DPRINTF(IExec, "[nvme.device:Expunge] OpenCnt=%u\n",
             devBase->dev_Base.dd_Library.lib_OpenCnt);
 
-    if (devBase->dev_Base.dd_Library.lib_OpenCnt != 0) {
+    BOOL busy = devBase->dev_Base.dd_Library.lib_OpenCnt != 0;
+    for (ULONG u = 0; u < devBase->num_global_units && !busy; u++)
+        busy = devBase->global_units[u] && devBase->global_units[u]->task;
+
+    if (busy) {
         devBase->dev_Base.dd_Library.lib_Flags |= LIBF_DELEXP;
         DPRINTF(IExec, "[nvme.device:Expunge] Deferred (LIBF_DELEXP set)\n");
         return 0;
@@ -74,13 +76,6 @@ BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
     if (devBase->reset_cb_installed) {
         IExec->RemResetCallback(&devBase->reset_cb);
         devBase->reset_cb_installed = FALSE;
-    }
-
-    /* Shut down every unit task first so nothing submits new I/O. */
-    for (ULONG u = 0; u < devBase->num_global_units; u++) {
-        struct NVMeUnit *unit = devBase->global_units[u];
-        if (unit)
-            UnitTask_Shutdown(devBase, unit);
     }
 
     /* Quiesce every controller BEFORE freeing the unit queue memory:

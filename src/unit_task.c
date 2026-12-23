@@ -10,18 +10,17 @@
  *   - unit->prp_list[]      — one pre-allocated PRP list page per slot
  *   - unit->timer_*         — a timer.device request for ticks/deadlines
  *
- * Event loop (interrupt-driven): harvest, drain the port, ring once,
- * harvest again, unmask INTMC, Wait().  The ISR masks the vector and
- * signals us on every completion; nothing spins.  With no IRQ
- * available the same loop sleeps on a 1 ms timer.device tick while
- * I/O is in flight and on Wait() when idle.  A 1 s watchdog tick
- * while I/O is in flight retires commands older than
- * NVME_IO_TIMEOUT_SECS (nvme_io.c).
+ * Event loop (interrupt-driven): harvest, watchdog, drain the port, ring
+ * once, harvest again, unmask INTMC, Wait().  The ISR masks the vector and
+ * signals us on every completion; nothing spins.  With no IRQ available
+ * the same loop sleeps on a 1 ms timer.device tick while I/O is in flight
+ * and on Wait() when idle.  While I/O is in flight a 1 s tick keeps the
+ * watchdog running (NVMeIO_Watchdog: timeouts, controller recovery).
  *
- * Startup uses a one-shot handshake (NVMeTaskStartMsg passed through
- * the new task's tc_UserData) so UnitTask_Start blocks until the task
- * has claimed its resources.  Shutdown raises SIGBREAKF_CTRL_C and
- * waits on an ack signal.
+ * Startup uses a one-shot handshake (NVMeTaskStartMsg passed through the
+ * new task's tc_UserData) so UnitTask_Start blocks until the task has
+ * claimed its resources.  There is no shutdown: once started the task
+ * runs until the machine does (see Close.c).
  *
  * HD_SCSICMD is handled here because NVMe is not SCSI but several
  * Workbench tools (Media Toolbox, HDToolbox, SFSCheck) still expect
@@ -52,9 +51,6 @@
 #define NVME_UNIT_TASK_PRI   10
 #define NVME_UNIT_TASK_STACK 16384
 
-/* Watchdog tick while I/O is in flight and interrupts do the waking. */
-#define NVME_WATCHDOG_TICK_US  1000000u
-
 /* ------------------------------------------------------------------ */
 /* Start message — passed via tc_UserData for handshake               */
 /* ------------------------------------------------------------------ */
@@ -81,6 +77,34 @@ static inline void fill_auto_sense(struct SCSICmd *scsiCmd, UBYTE sense_key,
 }
 
 #define SCSI_SENSE_ILLEGAL_REQUEST NVME_SSK_ILLEGAL_REQUEST
+
+/* CDB length by opcode group (SAM: bits 7:5); 0 = no fixed length. */
+static ULONG cdb_length(UBYTE opcode)
+{
+    switch (opcode >> 5) {
+    case 0:  return 6;
+    case 1:
+    case 2:  return 10;
+    case 4:  return 16;
+    case 5:  return 12;
+    default: return 0;
+    }
+}
+
+/* Copy a synthesised response out, no more than the CDB's allocation
+ * length and the caller's buffer allow, and complete with GOOD. */
+static void scsi_respond(struct IOStdReq *ioreq, const UBYTE *resp,
+                         ULONG len, ULONG alloc_len)
+{
+    struct SCSICmd *scsi = (struct SCSICmd *)ioreq->io_Data;
+    if (len > alloc_len)         len = alloc_len;
+    if (len > scsi->scsi_Length) len = scsi->scsi_Length;
+    if (len > 0)
+        memcpy(scsi->scsi_Data, resp, len);
+    scsi->scsi_Actual = len;
+    ioreq->io_Actual  = len;
+    ioreq->io_Error   = 0;
+}
 
 /* Copy a NUL-terminated identify string into a fixed-width SCSI field,
  * space-padding the tail (SPC requires ASCII fields padded with 0x20). */
@@ -121,7 +145,17 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
     scsiCmd->scsi_CmdActual  = scsiCmd->scsi_CmdLength;
     scsiCmd->scsi_SenseActual = 0;
 
+    scsiCmd->scsi_Actual     = 0;
+
     UBYTE opcode = scsiCmd->scsi_Command[0];
+
+    /* The handlers index the CDB up to its full length. */
+    if (scsiCmd->scsi_CmdLength < cdb_length(opcode)) {
+        scsiCmd->scsi_Status = 2; /* CHECK CONDITION */
+        fill_auto_sense(scsiCmd, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+        return;
+    }
 
     DPRINTF(IExec, "[nvme.device:scsi] opcode=0x%02lx len=%lu\n",
             (ULONG)opcode, (ULONG)scsiCmd->scsi_Length);
@@ -138,11 +172,10 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
         UBYTE *cdb = scsiCmd->scsi_Command;
         UBYTE evpd = cdb[1] & 1;
         UBYTE page = cdb[2];
-        UBYTE *buf = (UBYTE *)scsiCmd->scsi_Data;
-        ULONG alloc_len = scsiCmd->scsi_Length;
+        ULONG alloc_len = ((ULONG)cdb[3] << 8) | cdb[4];
         struct NVMeController *ctrl = unit->ctrl;
 
-        if (!buf || alloc_len == 0) {
+        if (!scsiCmd->scsi_Data || scsiCmd->scsi_Length == 0) {
             scsiCmd->scsi_Status = 2; /* CHECK CONDITION */
             fill_auto_sense(scsiCmd, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
             ioreq->io_Error = HFERR_BadStatus;
@@ -161,11 +194,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
                 resp[4] = 0x00; /* page 0x00 */
                 resp[5] = 0x80; /* page 0x80 */
                 resp[6] = 0x83; /* page 0x83 */
-                ULONG copy = alloc_len < 7 ? alloc_len : 7;
-                memcpy(buf, resp, copy);
-                scsiCmd->scsi_Actual = copy;
-                ioreq->io_Actual = copy;
-                ioreq->io_Error = 0;
+                scsi_respond(ioreq, resp, sizeof(resp), alloc_len);
                 return;
             }
             case 0x80: { /* Unit Serial Number — real controller serial
@@ -188,11 +217,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
                 slen += fmt_ulong(&resp[4 + slen], unit->nsid);
                 resp[3] = (UBYTE)slen;
                 ULONG total = 4 + slen;
-                ULONG copy = alloc_len < total ? alloc_len : total;
-                memcpy(buf, resp, copy);
-                scsiCmd->scsi_Actual = copy;
-                ioreq->io_Actual = copy;
-                ioreq->io_Error = 0;
+                scsi_respond(ioreq, resp, total, alloc_len);
                 return;
             }
             case 0x83: { /* Device Identification — T10 vendor-ID
@@ -216,11 +241,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
                 resp[7] = (UBYTE)idlen;
                 memcpy(&resp[8], id, idlen);
                 ULONG total = 4 + desig_len;
-                ULONG copy = alloc_len < total ? alloc_len : total;
-                memcpy(buf, resp, copy);
-                scsiCmd->scsi_Actual = copy;
-                ioreq->io_Actual = copy;
-                ioreq->io_Error = 0;
+                scsi_respond(ioreq, resp, total, alloc_len);
                 return;
             }
             default:
@@ -252,11 +273,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
         scsi_pad_copy(&resp[32],
                       (ctrl->fw_rev[0] != '\0') ? ctrl->fw_rev : "1.0", 4);
 
-        ULONG copy = alloc_len < 36 ? alloc_len : 36;
-        memcpy(buf, resp, copy);
-        scsiCmd->scsi_Actual = copy;
-        ioreq->io_Actual = copy;
-        ioreq->io_Error = 0;
+        scsi_respond(ioreq, resp, sizeof(resp), alloc_len);
         return;
     }
 
@@ -286,6 +303,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
     case 0x25: { /* READ CAPACITY (10) */
         if (!scsiCmd->scsi_Data || scsiCmd->scsi_Length < 8) {
             scsiCmd->scsi_Status = 2;
+            fill_auto_sense(scsiCmd, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
             ioreq->io_Error = HFERR_BadStatus;
             return;
         }
@@ -322,16 +340,19 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
             ioreq->io_Error = HFERR_BadStatus;
             return;
         }
-        if (!scsiCmd->scsi_Data || scsiCmd->scsi_Length < 32) {
+        ULONG alloc_len = ((ULONG)cdb[10] << 24) | ((ULONG)cdb[11] << 16) |
+                          ((ULONG)cdb[12] << 8)  |  (ULONG)cdb[13];
+        if (!scsiCmd->scsi_Data) {
             scsiCmd->scsi_Status = 2;
+            fill_auto_sense(scsiCmd, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
             ioreq->io_Error = HFERR_BadStatus;
             return;
         }
 
         uint64 last_lba = (unit->total_blocks > 0) ? (unit->total_blocks - 1) : 0;
         ULONG  lbs      = unit->block_size;
-        UBYTE *buf      = (UBYTE *)scsiCmd->scsi_Data;
-        memset(buf, 0, 32);
+        UBYTE  buf[32];
+        memset(buf, 0, sizeof(buf));
 
         /* Bytes 0-7: last LBA, 64-bit big-endian. */
         buf[0] = (UBYTE)(last_lba >> 56);
@@ -352,9 +373,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
          * Bytes 14-15: LALBA=0 (16 bits, lowest aligned LBA).
          * Bytes 16-31: reserved.  All zero already from memset. */
 
-        scsiCmd->scsi_Actual = 32;
-        ioreq->io_Actual     = 32;
-        ioreq->io_Error      = 0;
+        scsi_respond(ioreq, buf, sizeof(buf), alloc_len);
         return;
     }
 
@@ -369,8 +388,11 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
         sqe.cdw0 = NVME_CMD_FLUSH;      /* cid embedded by SubmitAndWait */
         sqe.nsid = unit->nsid;
 
-        UWORD nvme_status = NVMeIO_SubmitAndWait(devBase, unit, ioreq, &sqe);
-        if (nvme_status == 0) {
+        /* Flush covers only commands that have completed. */
+        NVMeIO_WaitUntil(devBase, unit, NVMeIO_NoneInflight, NULL);
+        unit->stats.flushes++;
+        LONG err = NVMeIO_SubmitAndWait(devBase, unit, ioreq, &sqe);
+        if (err == 0) {
             scsiCmd->scsi_Status = 0;   /* GOOD */
             scsiCmd->scsi_Actual = 0;
             ioreq->io_Actual     = 0;
@@ -380,8 +402,7 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
             /* MEDIUM ERROR with ASC 0x00 ASCQ 0x00 — generic "nope". */
             fill_auto_sense(scsiCmd, 0x03 /* MEDIUM ERROR */, 0x00, 0x00);
             ioreq->io_Actual     = 0;
-            if (ioreq->io_Error == 0)
-                ioreq->io_Error = HFERR_BadStatus;
+            ioreq->io_Error      = (BYTE)err;
         }
         return;
     }
@@ -398,146 +419,124 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
 }
 
 /* ------------------------------------------------------------------ */
-/* Inflight back-pressure                                              */
-/*                                                                      */
-/* The pipeline has NVME_MAX_INFLIGHT slots.  When a burst of async    */
-/* requests exceeds that, the correct behaviour is to WAIT for a slot  */
-/* (the caller used SendIO precisely because it wants queueing), not   */
-/* to fail with IOERR_UNITBUSY.  The shadow SQ tail may hold batched-  */
-/* but-unpublished SQEs, so ring FIRST — otherwise the very commands   */
-/* that will free the slots are invisible to the controller.           */
+/* Read/Write dispatch                                                 */
 /* ------------------------------------------------------------------ */
 
-static BOOL wait_for_free_slot(struct NVMeBase *devBase, struct NVMeUnit *unit)
+/* The 64-bit byte offset of a transfer.  Only the 64-bit commands carry a
+ * high half, in io_Actual; for the others that field is leftover from an
+ * earlier use of the request and must be ignored. */
+static uint64 request_offset(const struct IOStdReq *ioreq)
 {
-    NVMeIO_RingSQ(unit);   /* publish anything batched so it can complete */
-    return NVMeIO_WaitUntil(devBase, unit, NVMeIO_AnySlotFree, NULL,
-                            NVME_IO_TIMEOUT_SECS);
+    switch (ioreq->io_Command) {
+    case TD_READ64:
+    case TD_WRITE64:
+    case TD_FORMAT64:
+    case NSCMD_TD_READ64:
+    case NSCMD_TD_WRITE64:
+    case NSCMD_TD_FORMAT64:
+    case NSCMD_ETD_READ64:
+    case NSCMD_ETD_WRITE64:
+    case NSCMD_ETD_FORMAT64:
+        return ((uint64)ioreq->io_Actual << 32) | (uint64)ioreq->io_Offset;
+    default:
+        return (uint64)ioreq->io_Offset;
+    }
 }
 
-/* ------------------------------------------------------------------ */
-/* Read/Write dispatch with MDTS chunking                              */
-/*                                                                      */
-/* If the transfer exceeds the controller's max_transfer_bytes (MDTS), */
-/* split into multiple NVMe commands. Each chunk is submitted and then */
-/* waited for before sending the next.  The original IOStdReq is       */
-/* replied once all chunks complete (or on first error).               */
-/* ------------------------------------------------------------------ */
+/* Is the transfer whole blocks, inside the namespace, from a buffer?
+ * Checked before anything is submitted, so that a bad request can never
+ * complete partly.  Returns 0 or the io_Error. */
+static LONG check_transfer(const struct NVMeUnit *unit,
+                           const struct IOStdReq *ioreq, uint64 offset)
+{
+    ULONG block_mask = unit->block_size - 1;
+
+    if (((ULONG)offset & block_mask) != 0)
+        return IOERR_BADADDRESS;
+    if ((ioreq->io_Length & block_mask) != 0 ||
+        (ioreq->io_Length != 0 && ioreq->io_Data == NULL))
+        return IOERR_BADLENGTH;
+
+    uint64 lba  = offset >> unit->block_shift;
+    ULONG  nblk = ioreq->io_Length >> unit->block_shift;
+    if (lba > unit->total_blocks || nblk > unit->total_blocks - lba)
+        return IOERR_BADADDRESS;
+    return 0;
+}
+
+/* Submit, waiting for a slot while the pipeline is full.  The caller used
+ * SendIO because it wants queueing, so a burst is back-pressure, not an
+ * error. */
+static LONG submit_waiting(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                           struct IOStdReq *ioreq, BOOL is_write,
+                           uint64 offset, UBYTE *data, ULONG length, BOOL sync)
+{
+    LONG rc;
+    while ((rc = NVMeIO_SubmitNoRing(devBase, unit, ioreq, is_write,
+                                     offset, data, length, sync)) == -1) {
+        unit->stats.unitbusy_hits++;
+        NVMeIO_WaitUntil(devBase, unit, NVMeIO_AnySlotFree, NULL);
+    }
+    return rc;
+}
 
 static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
                         struct IOStdReq *ioreq, BOOL is_write,
                         struct ExecIFace *IExec)
 {
-    ULONG total_len = ioreq->io_Length;
-    ULONG max_chunk = unit->ctrl->max_transfer_bytes;
+    uint64 offset    = request_offset(ioreq);
+    UBYTE *data      = (UBYTE *)ioreq->io_Data;
+    ULONG  total_len = ioreq->io_Length;
+    ULONG  max_chunk = unit->ctrl->max_transfer_bytes;
 
-    /* Fast path: transfer fits in one NVMe command.  Use the no-ring
-     * primitive so the event loop can batch a burst of submissions
-     * behind a single doorbell write.  A full pipeline applies
-     * back-pressure (wait for a slot) rather than failing. */
+    LONG err = check_transfer(unit, ioreq, offset);
+    if (err != 0 || total_len == 0)
+        goto reply;
+
+    /* A PRP entry must be dword aligned (NVMe 1.4 §4.3), so a buffer that
+     * is not can only go through the bounce buffer. */
+    if (((ULONG)data & 3) != 0 && max_chunk > NVME_BOUNCE_SIZE)
+        max_chunk = NVME_BOUNCE_SIZE;
+
+    /* Fast path: one command.  Not rung here, so the event loop can put a
+     * burst of submissions behind a single doorbell write. */
     if (total_len <= max_chunk) {
-        LONG rc = NVMeIO_SubmitNoRing(devBase, unit, ioreq, is_write);
-        if (rc == -1) {
-            unit->stats.unitbusy_hits++;
-            if (wait_for_free_slot(devBase, unit))
-                rc = NVMeIO_SubmitNoRing(devBase, unit, ioreq, is_write);
-        }
-        if (rc == 0) return; /* async — Harvest will ReplyMsg */
-        if (rc == -1)
-            ioreq->io_Error = IOERR_UNITBUSY;   /* pipeline dead for 30 s */
-        IExec->ReplyMsg((struct Message *)ioreq);
-        return;
+        if (submit_waiting(devBase, unit, ioreq, is_write, offset, data,
+                           total_len, FALSE) >= 0)
+            return; /* async — Harvest will ReplyMsg */
+        err = ioreq->io_Error;
+        goto reply;
     }
 
-    /* Transfer exceeds MDTS — will need chunking. */
+    /* Several commands, one after the other.  The request itself stays as
+     * the caller wrote it; we reply it when all are done, or on the first
+     * error. */
     unit->stats.mdts_splits++;
-
-    /* Chunked path: split into max_chunk-sized pieces.
-     * We temporarily modify the IOStdReq fields for each chunk,
-     * then restore them before replying. */
-    ULONG orig_offset = ioreq->io_Offset;
-    ULONG orig_actual = ioreq->io_Actual; /* high 32 of 64-bit offset, or 0 */
-    APTR  orig_data   = ioreq->io_Data;
-    ULONG orig_length = ioreq->io_Length;
-
-    ULONG done = 0;
-    ioreq->io_Error = 0;
-
     DPRINTF(IExec, "[nvme.device:dispatch] Chunking %s: %lu bytes into %lu-byte chunks\n",
             is_write ? "WRITE" : "READ", total_len, max_chunk);
 
-    while (done < total_len) {
+    for (ULONG done = 0; done < total_len; ) {
         ULONG chunk = total_len - done;
         if (chunk > max_chunk)
             chunk = max_chunk;
 
-        /* Compute 64-bit byte offset for this chunk */
-        uint64 base_off = ((uint64)orig_actual << 32) | (uint64)orig_offset;
-        uint64 chunk_off = base_off + done;
-
-        /* Set up IOStdReq for this chunk */
-        ioreq->io_Offset = (ULONG)(chunk_off & 0xFFFFFFFF);
-        ioreq->io_Actual = (ULONG)(chunk_off >> 32);
-        ioreq->io_Data   = (APTR)((UBYTE *)orig_data + done);
-        ioreq->io_Length = chunk;
-
-        LONG rc = NVMeIO_Submit(devBase, unit, ioreq, is_write);
-        if (rc == -1) {
-            /* Pipeline full of other requests — wait for a slot. */
-            unit->stats.unitbusy_hits++;
-            if (wait_for_free_slot(devBase, unit))
-                rc = NVMeIO_Submit(devBase, unit, ioreq, is_write);
-        }
-        if (rc != 0) {
-            /* Submit failed — no inflight to harvest */
-            if (rc == -1)
-                ioreq->io_Error = IOERR_UNITBUSY;
+        LONG rc = submit_waiting(devBase, unit, ioreq, is_write,
+                                 offset + done, data + done, chunk, TRUE);
+        if (rc < 0) {
+            err = ioreq->io_Error;
             break;
         }
-
-        /* Find which slot has this ioreq */
-        LONG slot = -1;
-        for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-            if (unit->inflight[i].ioreq == ioreq) {
-                slot = i;
-                break;
-            }
-        }
-
-        if (slot < 0) {
-            /* Should not happen — Submit returned 0 */
-            ioreq->io_Error = IOERR_ABORTED;
+        LONG slot = rc - 1;
+        NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot);
+        err = unit->inflight[slot].result;
+        if (err != 0)
             break;
-        }
-
-        /* Suppress the normal ReplyMsg for this chunk: we wait for the
-         * slot from inside the unit task, exactly like
-         * NVMeIO_SubmitAndWait does, and reply the IORequest ourselves
-         * once all chunks are done.  Harvest only ever runs on this
-         * task, so setting the flag after Submit is race-free. */
-        unit->inflight[slot].suppress_reply = TRUE;
-
-        if (!NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot,
-                              NVME_IO_TIMEOUT_SECS)) {
-            /* Timed out: park the slot (it releases the DMA pin and
-             * issues Abort); the request is failed as a whole. */
-            NVMeIO_TimeoutSlot(devBase, unit, slot);
-            ioreq->io_Error = IOERR_ABORTED;
-            break;
-        }
-
-        if (ioreq->io_Error != 0)
-            break; /* NVMe error on this chunk */
-
         done += chunk;
     }
 
-    /* Restore original IOStdReq fields */
-    ioreq->io_Offset = orig_offset;
-    ioreq->io_Actual = (ioreq->io_Error == 0) ? orig_length : 0;
-    ioreq->io_Data   = orig_data;
-    ioreq->io_Length = orig_length;
-
+reply:
+    ioreq->io_Error  = (BYTE)err;
+    ioreq->io_Actual = (err == 0) ? total_len : 0;
     IExec->ReplyMsg((struct Message *)ioreq);
 }
 
@@ -582,15 +581,12 @@ static void dispatch_ioreq(struct NVMeBase *devBase, struct NVMeUnit *unit,
     case CMD_UPDATE:
     case CMD_FLUSH:
     case ETD_UPDATE: {
-        LONG rc = NVMeIO_Flush(devBase, unit, ioreq);
-        if (rc == -1) {
-            unit->stats.unitbusy_hits++;
-            if (wait_for_free_slot(devBase, unit))
-                rc = NVMeIO_Flush(devBase, unit, ioreq);
-        }
-        if (rc == 0) return;
-        if (rc == -1)
-            ioreq->io_Error = IOERR_UNITBUSY;
+        /* Flush covers only commands that have completed, and the caller
+         * means every write it queued before this. */
+        NVMeIO_WaitUntil(devBase, unit, NVMeIO_NoneInflight, NULL);
+        if (NVMeIO_Flush(devBase, unit, ioreq) == 0)
+            return;
+        ioreq->io_Actual = 0;
         IExec->ReplyMsg((struct Message *)ioreq);
         return;
     }
@@ -615,6 +611,7 @@ static void dispatch_ioreq(struct NVMeBase *devBase, struct NVMeUnit *unit,
             dg->dg_BufMemType   = MEMF_PUBLIC;
             dg->dg_DeviceType   = DG_DIRECT_ACCESS;
             dg->dg_Flags        = 0;
+            dg->dg_Reserved     = 0;   /* SFS looks at it */
             ioreq->io_Actual    = sizeof(struct DriveGeometry);
             ioreq->io_Error     = 0;
         } else {
@@ -703,24 +700,6 @@ static BOOL open_unit_timer(struct ExecIFace *IExec, struct NVMeUnit *unit)
     return TRUE;
 }
 
-static void close_unit_timer(struct ExecIFace *IExec, struct NVMeUnit *unit)
-{
-    if (!unit->timer_ok)
-        return;
-    if (unit->timer_pending) {
-        IExec->AbortIO((struct IORequest *)unit->timer_req);
-        IExec->WaitIO((struct IORequest *)unit->timer_req);
-        unit->timer_pending = FALSE;
-    }
-    IExec->CloseDevice((struct IORequest *)unit->timer_req);
-    IExec->FreeSysObject(ASOT_IOREQUEST, unit->timer_req);
-    IExec->FreeSysObject(ASOT_PORT, unit->timer_port);
-    unit->timer_req  = NULL;
-    unit->timer_port = NULL;
-    unit->timer_mask = 0;
-    unit->timer_ok   = FALSE;
-}
-
 /* ------------------------------------------------------------------ */
 /* Unit task entry point                                               */
 /* ------------------------------------------------------------------ */
@@ -778,7 +757,7 @@ static void unit_task_entry(void)
     /* Signal parent that we're ready */
     IExec->Signal(parent, ready_mask);
 
-    ULONG extra_mask = unit->io_port_mask | SIGBREAKF_CTRL_C;
+    ULONG extra_mask = unit->io_port_mask;
     struct IOStdReq *req;
 
     /* Main event loop.
@@ -787,41 +766,31 @@ static void unit_task_entry(void)
      * completion; we harvest, unmask INTMC, and Wait().  The unmask
      * happens BEFORE the sleep so a CQE that landed after our last
      * harvest re-asserts the level line and wakes us immediately.
-     * While I/O is in flight a 1 s watchdog tick retires commands that
-     * have exceeded NVME_IO_TIMEOUT_SECS.
+     * While I/O is in flight a 1 s tick keeps the watchdog looking.
      *
      * Polling mode (no IRQ): identical, except that a 1 ms timer.device
      * tick does the waking while I/O is in flight.
      *
      * Either way an idle unit sits in Wait() and costs nothing. */
-    while (!unit->task_shutdown) {
-        /* Always harvest first — handles ISR wakeup and stray CQEs */
+    for (;;) {
+        /* Always harvest first — handles ISR wakeup and stray CQEs.  The
+         * watchdog comes before any submission: after a controller reset
+         * it is what gives us queues again. */
         NVMeIO_Harvest(devBase, unit);
+        NVMeIO_Watchdog(devBase, unit);
 
-        /* Dispatch pending I/O requests.  dispatch_ioreq may submit an
-         * NVMe SQE via the no-ring primitive; we snapshot io_sq_tail
-         * before the drain and ring the doorbell exactly once if any
-         * SQEs were queued.  Callers that need an immediate doorbell
-         * write (Flush, the chunked path) ring themselves; the second
-         * ring here is a no-op write of the same value. */
-        UWORD tail_before = unit->io_sq_tail;
-        while ((req = (struct IOStdReq *)IExec->GetMsg(unit->io_port)) != NULL) {
+        /* Dispatch pending I/O requests: they are submitted without a
+         * doorbell, and rung once for the whole burst. */
+        while ((req = (struct IOStdReq *)IExec->GetMsg(unit->io_port)) != NULL)
             dispatch_ioreq(devBase, unit, req);
-        }
-        if (unit->io_sq_tail != tail_before)
-            NVMeIO_RingSQ(unit);
+        NVMeIO_RingSQ(unit);
 
-        /* Harvest again to catch fast completions and to retire anything
-         * that has been waiting too long. */
+        /* Harvest again to catch fast completions. */
         NVMeIO_Harvest(devBase, unit);
-        NVMeIO_CheckTimeouts(devBase, unit);
-
-        BOOL has_inflight = unit->zombies != 0;
-        for (int i = 0; i < NVME_MAX_INFLIGHT && !has_inflight; i++)
-            if (unit->inflight[i].ioreq != NULL) has_inflight = TRUE;
+        NVMeIO_Watchdog(devBase, unit);
 
         ULONG tick = 0;
-        if (has_inflight)
+        if (!NVMeIO_NoneInflight(unit, NULL))
             tick = ctrl->irq_installed ? NVME_WATCHDOG_TICK_US : NVME_POLL_TICK_US;
 
         /* Unmask before sleeping (never after: an interrupt raised while
@@ -831,9 +800,7 @@ static void unit_task_entry(void)
 
         ULONG signals = NVMeIO_Sleep(devBase, unit, extra_mask, tick);
 
-        if (signals & SIGBREAKF_CTRL_C)
-            break;
-
+        (void)signals;   /* only logged */
         DPRINTF(IExec, "[nvme.device:task%lu] Woke: signals=0x%08lx (%s%s%s)\n",
                 unit->unit_num, signals,
                 (signals & unit->io_signal_mask) ? "ISR " : "",
@@ -841,49 +808,13 @@ static void unit_task_entry(void)
                 (signals & unit->timer_mask)     ? "TICK " : "");
     }
 
-    DLOG(IExec, "[nvme.device:task%lu] exit: draining port\n", unit->unit_num);
-
-    /* Drain any pending I/O with abort */
-    while ((req = (struct IOStdReq *)IExec->GetMsg(unit->io_port)) != NULL) {
-        req->io_Error = IOERR_ABORTED;
-        IExec->ReplyMsg((struct Message *)req);
-    }
-
-    /* Stop the ISR from signalling a task that is about to vanish. */
-    unit->io_wait_task = NULL;
-    close_unit_timer(IExec, unit);
-
-    DLOG(IExec, "[nvme.device:task%lu] exit: freeing port+signal\n", unit->unit_num);
-
-    IExec->FreeSignal(sig);
-    NVME_LEAK_DEC(nvme_leak_signal);
-    IExec->FreeSysObject(ASOT_PORT, unit->io_port);
-    NVME_LEAK_DEC(nvme_leak_port);
-    unit->io_port        = NULL;
-    unit->io_signal_mask = 0;
-
-    DLOG(IExec, "[nvme.device:task%lu] exit: clearing unit->task (terminating)\n",
-         unit->unit_num);
-
-    /* Snapshot the ack destination before clearing unit->task — the
-     * parent may free those fields as soon as it unblocks from Wait. */
-    struct Task *ack_task = unit->shutdown_ack_task;
-    ULONG        ack_mask = unit->shutdown_ack_mask;
-
-    /* Publish task=NULL first.  When the parent unblocks it checks
-     * unit->task and expects it to already be NULL. */
-    unit->task = NULL;
-
-    /* Fallback-spin path has NULL ack fields — parent spins on
-     * unit->task, which we just cleared, so it'll exit shortly. */
-    if (ack_task && ack_mask)
-        IExec->Signal(ack_task, ack_mask);
 }
 
 /* ------------------------------------------------------------------ */
-/* UnitTask_Start / UnitTask_Shutdown                                  */
+/* UnitTask_Start                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Only for a start that failed: a running unit never gives these back. */
 static void free_unit_buffers(struct NVMeBase *devBase, struct NVMeUnit *unit)
 {
     struct ExecIFace *IExec = devBase->IExec;
@@ -948,12 +879,9 @@ BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
         }
     }
 
-    /* Reset the pipeline bookkeeping for this (re)start. */
     for (int i = 0; i < NVME_MAX_INFLIGHT; i++) {
-        unit->inflight[i].ioreq  = NULL;
-        unit->inflight[i].zombie = FALSE;
+        unit->inflight[i].ioreq = NULL;
     }
-    unit->zombies = 0;
 
     /* Allocate a ready signal bit in the current (parent) task */
     LONG ready_bit = IExec->AllocSignal(-1);
@@ -966,8 +894,6 @@ BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
     startMsg.parent_task = IExec->FindTask(NULL);
     startMsg.ready_bit   = ready_bit;
     startMsg.ready_mask  = 1UL << ready_bit;
-
-    unit->task_shutdown = FALSE;
 
     /* The task name lives in the (MEMF_SHARED) unit: CreateTask keeps
      * the pointer, it does not copy the string. */
@@ -1005,60 +931,4 @@ BOOL UnitTask_Start(struct NVMeBase *devBase, struct NVMeUnit *unit)
 fail:
     free_unit_buffers(devBase, unit);
     return FALSE;
-}
-
-void UnitTask_Shutdown(struct NVMeBase *devBase, struct NVMeUnit *unit)
-{
-    struct ExecIFace *IExec = devBase->IExec;
-
-    DLOG(IExec, "[nvme.device:shutdown] enter unit=%lu task=%p\n",
-         unit->unit_num, unit->task);
-
-    if (!unit->task) {
-        DLOG(IExec, "[nvme.device:shutdown] already stopped — early return\n");
-        return;
-    }
-
-    /* Signal handshake.  We can't just busy-wait on unit->task because
-     * Forbid/Permit is a nest-count barrier, NOT a yield.  Instead we
-     * block in Wait() while the unit task signals us back before it
-     * clears unit->task. */
-    LONG ack_bit = IExec->AllocSignal(-1);
-    if (ack_bit < 0) {
-        DLOG(IExec, "[nvme.device:shutdown] AllocSignal failed —"
-                    " falling back to spin\n");
-        unit->shutdown_ack_task = NULL;
-        unit->shutdown_ack_mask = 0;
-        unit->task_shutdown = TRUE;
-        IExec->Signal(unit->task, SIGBREAKF_CTRL_C);
-        while (unit->task != NULL) {
-            IExec->Forbid();
-            IExec->Permit();
-        }
-        free_unit_buffers(devBase, unit);
-        return;
-    }
-
-    unit->shutdown_ack_task = IExec->FindTask(NULL);
-    unit->shutdown_ack_mask = 1UL << ack_bit;
-
-    /* Memory-barrier ordering: publish ack fields BEFORE setting
-     * task_shutdown, so the task never sees shutdown without the ack
-     * target.  Forbid/Permit pair is the cheapest portable barrier. */
-    IExec->Forbid();
-    unit->task_shutdown = TRUE;
-    IExec->Permit();
-
-    IExec->Signal(unit->task, SIGBREAKF_CTRL_C);
-    DLOG(IExec, "[nvme.device:shutdown] signalled CTRL_C; Wait()ing for ack\n");
-
-    IExec->Wait(unit->shutdown_ack_mask);
-    IExec->FreeSignal(ack_bit);
-    unit->shutdown_ack_task = NULL;
-    unit->shutdown_ack_mask = 0;
-
-    DLOG(IExec, "[nvme.device:shutdown] ack received — task=%p\n", unit->task);
-
-    /* Release the persistent DMA pins, then the backing memory. */
-    free_unit_buffers(devBase, unit);
 }

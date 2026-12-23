@@ -25,6 +25,8 @@
 #include "nvme_device.h"
 #include <exec/exec.h>
 #include <exec/memory.h>
+#include <expansion/pci.h>
+#include <string.h>
 
 /* Ready-poll budget in time-base ticks: CAP.TO is in 500 ms units;
  * allow double the declared worst case, floored and capped
@@ -41,10 +43,10 @@ static uint64 ready_budget_ticks(ULONG cap_lo)
     return nvme_secs_to_ticks(secs);
 }
 
-/* Poll CSTS until (csts & mask) == want, CFS is set, or the deadline
- * passes.  Returns TRUE on the wanted state. */
+/* Poll CSTS until (csts & mask) == want, the controller is gone (all
+ * ones), CFS is set (if cfs_fails), or the deadline passes.  Returns TRUE on the wanted state. */
 static BOOL wait_csts(struct NVMeController *ctrl, ULONG mask, ULONG want,
-                      uint64 budget_ticks, const char *what)
+                      uint64 budget_ticks, BOOL cfs_fails, const char *what)
 {
     struct ExecIFace *IExec = ctrl->dev_base->IExec;
     ULONG  base     = ctrl->iobase;
@@ -53,7 +55,12 @@ static BOOL wait_csts(struct NVMeController *ctrl, ULONG mask, ULONG want,
 
     for (;;) {
         ULONG csts = NVME_R32(base, NULL, NVME_REG_CSTS);
-        if (csts & NVME_CSTS_CFS) {
+        if (csts == 0xFFFFFFFFu) {
+            DLOG(IExec, "[nvme.device:init] ctrl %lu: no answer during %s\n",
+                 ctrl->ctrl_idx, what);
+            return FALSE;
+        }
+        if (cfs_fails && (csts & NVME_CSTS_CFS)) {
             DLOG(IExec, "[nvme.device:init] ctrl %lu: CSTS.CFS during %s\n",
                  ctrl->ctrl_idx, what);
             return FALSE;
@@ -65,6 +72,128 @@ static BOOL wait_csts(struct NVMeController *ctrl, ULONG mask, ULONG want,
                  ctrl->ctrl_idx, what, csts);
             return FALSE;
         }
+    }
+}
+
+/* The last resort: without bus mastering no DMA can reach memory. */
+static void bus_master_off(struct NVMeController *ctrl)
+{
+    UWORD cmd = ctrl->pciDevice->ReadConfigWord(PCI_COMMAND);
+    cmd &= (UWORD)~PCI_COMMAND_MASTER;
+    ctrl->pciDevice->WriteConfigWord(PCI_COMMAND, cmd);
+}
+
+BOOL NVMe_StopDMA(struct NVMeController *ctrl)
+{
+    ULONG base = ctrl->iobase;
+    ULONG cc   = NVME_R32(base, NULL, NVME_REG_CC);
+
+    /* CFS is no reason to give up here: a reset is what clears it. */
+    if (cc != 0xFFFFFFFFu) {
+        if (cc & NVME_CC_EN)
+            NVME_W32(base, NULL, NVME_REG_CC, cc & ~NVME_CC_EN);
+        if (wait_csts(ctrl, NVME_CSTS_RDY, 0, ctrl->ready_ticks, FALSE, "stop"))
+            return TRUE;
+    }
+    bus_master_off(ctrl);
+    return FALSE;
+}
+
+/* Steps 3b-5: put the (already allocated) admin rings into their initial
+ * state, program them, enable, and wait for ready.  The controller must be
+ * disabled.  Used at init and after a reset. */
+static BOOL start_controller(struct NVMeController *ctrl)
+{
+    ULONG base = ctrl->iobase;
+
+    ctrl->admin_cq_isr_pos = NVME_ISR_POS_NONE;
+    memset(ctrl->admin_sq.virt, 0, ctrl->admin_sq.size);
+    memset(ctrl->admin_cq.virt, 0, ctrl->admin_cq.size);
+    NVMe_DmaFlush(&ctrl->admin_sq, 0, ctrl->admin_sq.size);
+    NVMe_DmaFlush(&ctrl->admin_cq, 0, ctrl->admin_cq.size);
+
+    ctrl->admin_sq_tail    = 0;
+    ctrl->admin_cq_head    = 0;
+    ctrl->admin_cq_phase   = 1;
+    ctrl->next_cmd_id      = 1;
+    ctrl->admin_dead       = FALSE;
+
+    /* Program ASQ / ACQ / AQA. */
+    NVME_W32(base, NULL, NVME_REG_ASQ_LO, ctrl->admin_sq.phys);
+    NVME_W32(base, NULL, NVME_REG_ASQ_HI, 0);
+    NVME_W32(base, NULL, NVME_REG_ACQ_LO, ctrl->admin_cq.phys);
+    NVME_W32(base, NULL, NVME_REG_ACQ_HI, 0);
+    NVME_W32(base, NULL, NVME_REG_AQA,
+             NVME_AQA_ASQS(NVME_ADMIN_QUEUE_DEPTH) |
+             NVME_AQA_ACQS(NVME_ADMIN_QUEUE_DEPTH));
+
+    /* 4. Enable controller.  CC.MPS must encode the page size we are
+     * actually using; NVME_CC_DEFAULT bakes in MPS(0) (4 KiB), which a
+     * controller whose CAP.MPSMIN > 0 would reject at enable time. */
+    NVME_W32(base, NULL, NVME_REG_CC,
+             NVME_CC_DEFAULT | NVME_CC_MPS(ctrl->mpsmin) | NVME_CC_EN);
+
+    /* 5. Wait CSTS.RDY=1; abort on CFS. */
+    if (!wait_csts(ctrl, NVME_CSTS_RDY, NVME_CSTS_RDY, ctrl->ready_ticks,
+                   TRUE, "enable"))
+        return FALSE;
+
+    /* Mask every interrupt vector.  Vector 0 (the only one INTx has) is
+     * unmasked by a unit task once it is able to harvest. */
+    NVME_W32(base, NULL, NVME_REG_INTMS, 0xFFFFFFFF);
+    ctrl->admin_cq_isr_pos = (1u << 16) | 0u;
+    return TRUE;
+}
+
+void NVMe_ResetController(struct NVMeController *ctrl, ULONG seen_epoch,
+                          const char *why)
+{
+    struct ExecIFace *IExec = ctrl->dev_base->IExec;
+
+    IExec->ObtainSemaphore(&ctrl->io_lock);
+    if (ctrl->dead || ctrl->reset_epoch != seen_epoch) {
+        IExec->ReleaseSemaphore(&ctrl->io_lock);
+        return;
+    }
+
+    IExec->DebugPrintF("[%s] controller %lu: %s - resetting it\n",
+                       DEVNAME, ctrl->ctrl_idx, why);
+
+    ctrl->admin_cq_isr_pos = NVME_ISR_POS_NONE;
+    nvme_w32(ctrl->iobase + NVME_REG_INTMS, 0xFFFFFFFF);
+
+    /* From here on nothing the old queues referenced is written again. */
+    BOOL ok = NVMe_StopDMA(ctrl);
+
+    if (ok && ++ctrl->resets_in_row > NVME_MAX_RESETS)
+        ok = FALSE;
+    if (ok) {
+        ok = start_controller(ctrl);
+        if (ok) {
+            /* A reset returns every feature to its default. */
+            (void)NVMe_SetNumQueues(ctrl, NVME_MAX_UNITS_PER_CTRL);
+            if (ctrl->vwc_present && !ctrl->vwc_enabled)
+                (void)NVMe_SetFeature(ctrl, NVME_FEATURE_VOLATILE_WRITE_CACHE, 0, 0);
+            ok = !ctrl->admin_dead;
+        }
+        if (!ok)
+            (void)NVMe_StopDMA(ctrl);
+    }
+    if (!ok) {
+        ctrl->admin_cq_isr_pos = NVME_ISR_POS_NONE;
+        ctrl->dead = TRUE;
+        IExec->DebugPrintF("[%s] controller %lu does not recover - its units"
+                           " fail all transfers until the next boot\n",
+                           DEVNAME, ctrl->ctrl_idx);
+    }
+
+    ctrl->reset_epoch++;
+    IExec->ReleaseSemaphore(&ctrl->io_lock);
+
+    for (ULONG i = 0; i < ctrl->num_units; i++) {
+        struct NVMeUnit *unit = ctrl->units[i];
+        if (unit && unit->io_wait_task)
+            IExec->Signal(unit->io_wait_task, unit->io_signal_mask);
     }
 }
 
@@ -85,6 +214,7 @@ BOOL InitNVMe(struct NVMeController *ctrl)
     ctrl->cap_dstrd = NVME_CAP_DSTRD_HI(cap_hi);   /* CAP[35:32], NOT CAP_LO */
 
     ULONG mpsmin = NVME_CAP_MPSMIN_HI(cap_hi);
+    ctrl->mpsmin    = mpsmin;
     ctrl->page_size = 4096u << mpsmin;
 
     /* Per-controller I/O queue depth: our compile-time depth, clamped
@@ -100,7 +230,7 @@ BOOL InitNVMe(struct NVMeController *ctrl)
         return FALSE;
     }
 
-    uint64 ready_ticks = ready_budget_ticks(cap_lo);
+    ctrl->ready_ticks = ready_budget_ticks(cap_lo);
 
     DLOG(IExec, "[nvme.device:init] ctrl %lu CAP: MQES=%lu DSTRD=%lu"
                 " MPSMIN=%lu page_size=%lu io_qdepth=%u TO=%lu\n",
@@ -111,8 +241,11 @@ BOOL InitNVMe(struct NVMeController *ctrl)
     ULONG cc = NVME_R32(base, NULL, NVME_REG_CC);
     if (cc & NVME_CC_EN) {
         NVME_W32(base, NULL, NVME_REG_CC, cc & ~NVME_CC_EN);
-        if (!wait_csts(ctrl, NVME_CSTS_RDY, 0, ready_ticks, "disable"))
-            goto err;
+        if (!wait_csts(ctrl, NVME_CSTS_RDY, 0, ctrl->ready_ticks, TRUE, "disable")) {
+            /* Still running with queues some earlier owner set up. */
+            bus_master_off(ctrl);
+            return FALSE;
+        }
     }
 
     /* 3. Allocate admin SQ + CQ.  The controller reads the SQ and writes
@@ -131,38 +264,12 @@ BOOL InitNVMe(struct NVMeController *ctrl)
         goto err;
     }
 
-    ctrl->admin_sq_tail    = 0;
-    ctrl->admin_cq_head    = 0;
-    ctrl->admin_cq_phase   = 1;
-    ctrl->admin_cq_isr_pos = (1u << 16) | 0u;
-    ctrl->next_cmd_id      = 1;
-    ctrl->admin_dead       = FALSE;
-
-    /* Program ASQ / ACQ / AQA. */
-    NVME_W32(base, NULL, NVME_REG_ASQ_LO, ctrl->admin_sq.phys);
-    NVME_W32(base, NULL, NVME_REG_ASQ_HI, 0);
-    NVME_W32(base, NULL, NVME_REG_ACQ_LO, ctrl->admin_cq.phys);
-    NVME_W32(base, NULL, NVME_REG_ACQ_HI, 0);
-    NVME_W32(base, NULL, NVME_REG_AQA,
-             NVME_AQA_ASQS(NVME_ADMIN_QUEUE_DEPTH) |
-             NVME_AQA_ACQS(NVME_ADMIN_QUEUE_DEPTH));
-
-    /* 4. Enable controller.  CC.MPS must encode the page size we are
-     * actually using; NVME_CC_DEFAULT bakes in MPS(0) (4 KiB), which a
-     * controller whose CAP.MPSMIN > 0 would reject at enable time. */
-    NVME_W32(base, NULL, NVME_REG_CC,
-             NVME_CC_DEFAULT | NVME_CC_MPS(mpsmin) | NVME_CC_EN);
-
-    /* 5. Wait CSTS.RDY=1; abort on CFS. */
-    if (!wait_csts(ctrl, NVME_CSTS_RDY, NVME_CSTS_RDY, ready_ticks, "enable"))
+    /* 3b-5. Program the rings, enable, wait for ready. */
+    if (!start_controller(ctrl))
         goto err;
 
     DLOG(IExec, "[nvme.device:init] ctrl %lu ready — VS=0x%08lx\n",
          ctrl->ctrl_idx, NVME_R32(base, NULL, NVME_REG_VS));
-
-    /* Mask every interrupt vector.  Vector 0 (the only one INTx has) is
-     * unmasked by the first unit task once it is able to harvest. */
-    NVME_W32(base, NULL, NVME_REG_INTMS, 0xFFFFFFFF);
 
     /* 6. Identify / Get Log Page scratch page (controller writes it). */
     if (!NVMe_DmaBufAlloc(devBase, &ctrl->identify, 4096,
@@ -185,6 +292,8 @@ BOOL InitNVMe(struct NVMeController *ctrl)
     return TRUE;
 
 err:
+    /* The controller may be enabled and hold these addresses. */
+    (void)NVMe_StopDMA(ctrl);
     NVMe_DmaBufFree(devBase, &ctrl->identify);
     NVMe_DmaBufFree(devBase, &ctrl->admin_cq);
     NVMe_DmaBufFree(devBase, &ctrl->admin_sq);
@@ -197,6 +306,12 @@ void NVMe_ShutdownController(struct NVMeController *ctrl)
 
     if (!ctrl->admin_sq.virt)
         return;   /* never initialised */
+    if (ctrl->dead)
+        return;   /* already stopped */
+
+    /* Nothing may raise the line from here on: there is no harvester for
+     * it while we shut down, nor after a warm restart. */
+    NVME_W32(base, NULL, NVME_REG_INTMS, 0xFFFFFFFF);
 
     /* Request normal shutdown; wait for CSTS.SHST = 10b (complete),
      * bounded — the backing memory may be about to be freed, or the
@@ -216,6 +331,10 @@ void NVMe_ShutdownController(struct NVMeController *ctrl)
             break;
         }
     }
+
+    /* Whether or not it confirmed: the memory is about to be freed or
+     * handed to the next boot. */
+    (void)NVMe_StopDMA(ctrl);
 }
 
 void CleanupNVMe(struct NVMeController *ctrl)

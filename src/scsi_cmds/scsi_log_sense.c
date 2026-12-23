@@ -31,15 +31,20 @@
 void NVMe_SCSI_FillSense(struct SCSICmd *scsi, UBYTE sense_key,
                          UBYTE asc, UBYTE ascq)
 {
-    if (scsi->scsi_SenseData && scsi->scsi_SenseLength >= 18) {
-        UBYTE *s = (UBYTE *)scsi->scsi_SenseData;
-        memset(s, 0, 18);
+    /* scsi_SenseData is only meaningful with the flag (scsidisk.h);
+     * without it the caller may have left anything there. */
+    if ((scsi->scsi_Flags & SCSIF_AUTOSENSE) && scsi->scsi_SenseData) {
+        UBYTE s[18];
+        ULONG n = scsi->scsi_SenseLength;
+        if (n > sizeof(s)) n = sizeof(s);
+        memset(s, 0, sizeof(s));
         s[0]  = 0x70;       /* fixed-format current error */
         s[2]  = sense_key;
         s[7]  = 10;         /* additional sense length */
         s[12] = asc;
         s[13] = ascq;
-        scsi->scsi_SenseActual = 18;
+        memcpy(scsi->scsi_SenseData, s, n);
+        scsi->scsi_SenseActual = n;
     }
 }
 
@@ -158,7 +163,8 @@ void NVMe_SCSI_HandleLogSense(struct NVMeBase *devBase,
 
     UBYTE page = cdb[2] & 0x3F;              /* page code, low 6 bits */
     UBYTE *buf = (UBYTE *)scsi->scsi_Data;
-    ULONG alloc = scsi->scsi_Length;
+    ULONG alloc = ((ULONG)cdb[7] << 8) | cdb[8];
+    if (alloc > scsi->scsi_Length) alloc = scsi->scsi_Length;
 
     DPRINTF(IExec, "[nvme.device:scsi-log] LOG SENSE page=0x%02lx alloc=%lu\n",
             (ULONG)page, alloc);

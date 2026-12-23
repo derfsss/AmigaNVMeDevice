@@ -31,9 +31,11 @@
 #include "unit_discovery.h"
 #include "version.h"
 #include <exec/exec.h>
+#include <exec/execbase.h>
+#include <exec/exectags.h>
 #include <exec/interrupts.h>
 
-extern const APTR devInterfaces[];
+extern APTR devInterfaces[];
 
 /* Runs on ColdReboot(), in user mode, under Forbid().  Registers only:
  * CC.SHN normal shutdown + bounded CSTS.SHST poll per controller, so the
@@ -46,6 +48,20 @@ static ULONG nvme_reset_callback(struct ExceptionContext *ctx,
     for (ULONG i = 0; i < devBase->num_controllers; i++)
         NVMe_ShutdownController(&devBase->controllers[i]);
     return 0;
+}
+
+/* Time base ticks per second (nvme_stats.h). */
+uint32 nvme_tb_hz = 0;
+
+static void read_timebase_speed(struct ExecIFace *IExec)
+{
+    uint32 eclock = (*(struct ExecBase **)4)->ex_EClockFrequency;
+    uint64 hz     = 0;
+
+    IExec->GetCPUInfoTags(GCIT_TimeBaseSpeed, &hz, TAG_DONE);
+    nvme_tb_hz = (hz >= 1000000u && hz <= 0xFFFFFFFFu) ? (uint32)hz : eclock;
+    DLOG(IExec, "[nvme.device:Init] time base %lu Hz (ex_EClockFrequency %lu)\n",
+         nvme_tb_hz, eclock);
 }
 
 static void release_pci(struct NVMeBase *devBase)
@@ -87,6 +103,8 @@ struct Library *_manager_Init(struct Library *library, BPTR seglist, struct Inte
     devBase->num_controllers  = 0;
     devBase->num_global_units = 0;
     devBase->reset_cb_installed = FALSE;
+    iexec->InitSemaphore(&devBase->open_lock);
+    read_timebase_speed(iexec);
 
     for (int i = 0; i < NVME_MAX_GLOBAL_UNITS; i++)
         devBase->global_units[i] = NULL;

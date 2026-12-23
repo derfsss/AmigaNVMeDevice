@@ -195,8 +195,8 @@ struct NVMeTaskStartMsg {
 
 ### Event loop
 ```
-Wait(io_port_mask | io_signal_mask | SIGBREAKF_CTRL_C)
-  CTRL_C → break (shutdown)
+Wait(io_port_mask | io_signal_mask | timer_mask)
+  timer_mask → NVMeIO_Watchdog (timeouts, reset, queue rebuild)
   io_signal_mask → NVMeIO_Harvest (ISR woke us)
   io_port_mask → GetMsg loop → dispatch_ioreq → NVMeIO_Harvest
 ```
@@ -208,14 +208,18 @@ Wait(io_port_mask | io_signal_mask | SIGBREAKF_CTRL_C)
 - DMA_ReadFromRAM for writes (device reads RAM); `0` for reads (device writes RAM)
 - cid = slot + 1 (avoid cid 0)
 
-### Shutdown (v1.57 signal handshake)
-- Parent allocates ack signal, stashes `{task, mask}` in the unit
-- Sets `task_shutdown = TRUE`, signals `SIGBREAKF_CTRL_C`
-- `Wait(ack_mask)` — proper scheduler yield (Forbid/Permit does **not**
-  yield to same-priority tasks and was observed spinning 432 M iterations
-  before v1.57's fix)
-- Task exit: snapshot ack fields, clear `unit->task` (volatile), then Signal
-  parent.  `task` and `task_shutdown` are `volatile` in `struct NVMeUnit`.
+### Lifetime (v1.71)
+- The task is started by the first Open (under `open_lock`) and never
+  stops; Close only replies held requests.  Expunge declines while any
+  unit task exists.
+
+### Recovery (v1.71)
+- `NVMeIO_Watchdog` runs once a second while I/O is in flight: Abort after
+  30 s, controller reset 5 s later, or at once if CSTS shows a failure.
+- `NVMe_ResetController` stops DMA, restarts the controller and raises
+  `ctrl->reset_epoch`.  Each unit task sees `unit->epoch` differ, fails its
+  interrupted requests and re-creates its own queues.
+- `NVME_MAX_RESETS` in a row without a completed command sets `ctrl->dead`.
 
 ---
 

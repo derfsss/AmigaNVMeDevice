@@ -132,6 +132,14 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
     ULONG bd_len = be16_read(param + 2);
     ULONG n_desc = bd_len / 16u;
 
+    /* Never look at more than the CDB says was sent. */
+    if (param_len < 8u || n_desc > (param_len - 8u) / 16u) {
+        scsi->scsi_Status = 2;
+        NVMe_SCSI_FillSense(scsi, NVME_SSK_ILLEGAL_REQUEST, 0x1A, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+        return;
+    }
+
     if (n_desc == 0) {
         scsi->scsi_Status    = 0;
         scsi->scsi_Actual    = 0;
@@ -168,36 +176,58 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
     UBYTE *src  = param + 8;
     UBYTE *dst  = (UBYTE *)unit->dsm.virt;
 
+    ULONG n_ranges = 0;
     for (ULONG i = 0; i < n_desc; i++) {
         uint64 slba    = be64_read(src + 0);
         ULONG  blocks  = be32_read(src + 8);
+        src += 16;
+
+        /* All or nothing: refuse before anything has been deallocated. */
+        if (slba > unit->total_blocks || blocks > unit->total_blocks - slba) {
+            scsi->scsi_Status = 2;
+            NVMe_SCSI_FillSense(scsi, NVME_SSK_ILLEGAL_REQUEST, 0x21, 0x00);
+            ioreq->io_Error = HFERR_BadStatus;
+            return;
+        }
+        if (blocks == 0)
+            continue;   /* legal in SCSI, not a DSM range */
 
         dsm_w32_le(dst + 0,  0u);                      /* cattr = 0 */
         dsm_w32_le(dst + 4,  blocks);                  /* nlb */
         dsm_w32_le(dst + 8,  (ULONG)(slba & 0xFFFFFFFFu)); /* slba lo */
         dsm_w32_le(dst + 12, (ULONG)(slba >> 32));     /* slba hi */
 
-        src += 16;
         dst += 16;
+        n_ranges++;
+    }
+    if (n_ranges == 0) {
+        scsi->scsi_Status = 0;
+        scsi->scsi_Actual = 0;
+        ioreq->io_Actual  = 0;
+        ioreq->io_Error   = 0;
+        return;
     }
     /* The controller reads the range page: push the descriptors out of
      * the cache before the doorbell (nvme_dma.h rule 1). */
-    NVMe_DmaFlush(&unit->dsm, 0, n_desc * 16u);
+    NVMe_DmaFlush(&unit->dsm, 0, n_ranges * 16u);
 
     /* Build the DSM SQE.  PRP1 points at the pinned range-descriptor
      * page; PRP2 is zero because the data fits in one page (256 * 16
-     * bytes = 4 KiB).  CDW10 NR = n_desc - 1, CDW11 attribute = AD. */
+     * bytes = 4 KiB).  CDW10 NR = n_ranges - 1, CDW11 attribute = AD. */
     struct nvme_sqe sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.cdw0    = NVME_CMD_DSM;                 /* cid embedded by SubmitAndWait */
     sqe.nsid    = unit->nsid;
     sqe.prp1_lo = unit->dsm.phys;
     sqe.prp1_hi = 0;
-    sqe.cdw10   = (ULONG)(n_desc - 1) & 0xFFu;
+    sqe.cdw10   = (n_ranges - 1) & 0xFFu;
     sqe.cdw11   = NVME_DSM_ATTR_AD;
 
-    UWORD nvme_status = NVMeIO_SubmitAndWait(devBase, unit, ioreq, &sqe);
-    if (nvme_status == 0) {
+    /* The controller may reorder commands: let earlier writes to these
+     * blocks finish first. */
+    NVMeIO_WaitUntil(devBase, unit, NVMeIO_NoneInflight, NULL);
+    LONG err = NVMeIO_SubmitAndWait(devBase, unit, ioreq, &sqe);
+    if (err == 0) {
         scsi->scsi_Status = 0;   /* GOOD */
         scsi->scsi_Actual = 0;
         ioreq->io_Actual  = 0;
@@ -206,7 +236,6 @@ void NVMe_SCSI_HandleUnmap(struct NVMeBase *devBase,
         scsi->scsi_Status = 2;   /* CHECK CONDITION */
         NVMe_SCSI_FillSense(scsi, NVME_SSK_MEDIUM_ERROR, 0x00, 0x00);
         ioreq->io_Actual  = 0;
-        if (ioreq->io_Error == 0)
-            ioreq->io_Error = HFERR_BadStatus;
+        ioreq->io_Error   = (BYTE)err;
     }
 }

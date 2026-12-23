@@ -10,17 +10,17 @@
  *       ever touching the unit task.
  *
  *   Held commands
- *       TD_ADDCHANGEINT and TD_REMOVE stash the IORequest on the unit
- *       (one slot each) and are NOT replied.  They're released in
- *       Close() or by a matching TD_REMCHANGEINT; fixed-media
- *       semantics require that they stay pending forever otherwise.
+ *       TD_ADDCHANGEINT and TD_REMOVE put the IORequest on the unit's
+ *       held list (any number of clients) and are NOT replied: fixed
+ *       media never changes.  TD_REMCHANGEINT, AbortIO or the last close
+ *       hands them back.
  *
  *   Async I/O commands
  *       CMD_READ/WRITE/UPDATE, their TD_*64 and NSCMD_* variants, and
  *       HD_SCSICMD — all PutMsg'd to unit->io_port and handled by the
  *       unit task so BeginIO never blocks on actual I/O.
  *
- * AbortIO finds a queued IORequest and removes it before it's picked
+ * AbortIO finds a held or queued IORequest and removes it before it's picked
  * up; once a request is committed to the NVMe SQ it cannot be aborted
  * and the function returns a nonzero error.
  */
@@ -56,6 +56,72 @@ static const UWORD nvme_supported_cmds[] = {
     0
 };
 
+/* Hold a request until ReleaseHeld* / AbortIO.  NT_MESSAGE makes CheckIO
+ * and WaitIO see it as pending. */
+static void hold_request(struct ExecIFace *IExec, struct NVMeUnit *unit,
+                         struct IOStdReq *ioreq)
+{
+    ioreq->io_Flags &= ~IOF_QUICK;
+    IExec->Forbid();
+    ioreq->io_Message.mn_Node.ln_Type = NT_MESSAGE;
+    IExec->AddTail((struct List *)&unit->held, &ioreq->io_Message.mn_Node);
+    IExec->Permit();
+}
+
+/* Take `ioreq` off the held list.  FALSE if it is not on it. */
+static BOOL unhold_request(struct ExecIFace *IExec, struct NVMeUnit *unit,
+                           struct IOStdReq *ioreq)
+{
+    BOOL found = FALSE;
+    IExec->Forbid();
+    for (struct Node *n = (struct Node *)unit->held.mlh_Head; n->ln_Succ; n = n->ln_Succ) {
+        if (n == &ioreq->io_Message.mn_Node) {
+            IExec->Remove(n);
+            found = TRUE;
+            break;
+        }
+    }
+    IExec->Permit();
+    return found;
+}
+
+/* A client that removes its handler with a different IORequest: find the
+ * one it added by the Interrupt both point to.  If there is no such
+ * match but only one request is held, it must be that one. */
+static struct IOStdReq *unhold_by_data(struct ExecIFace *IExec,
+                                       struct NVMeUnit *unit, APTR data)
+{
+    struct IOStdReq *match = NULL;
+    IExec->Forbid();
+    struct Node *first = (struct Node *)unit->held.mlh_Head;
+    for (struct Node *n = first; n->ln_Succ; n = n->ln_Succ) {
+        struct IOStdReq *r = (struct IOStdReq *)n;
+        if (r->io_Command == TD_ADDCHANGEINT && r->io_Data == data) {
+            match = r;
+            break;
+        }
+    }
+    if (!match && first->ln_Succ && !first->ln_Succ->ln_Succ)
+        match = (struct IOStdReq *)first;
+    if (match)
+        IExec->Remove(&match->io_Message.mn_Node);
+    IExec->Permit();
+    return match;
+}
+
+void NVMe_ReleaseHeld(struct NVMeBase *devBase, struct NVMeUnit *unit)
+{
+    struct ExecIFace *IExec = devBase->IExec;
+    struct IOStdReq  *req;
+
+    IExec->Forbid();
+    while ((req = (struct IOStdReq *)IExec->RemHead((struct List *)&unit->held)) != NULL) {
+        req->io_Error = 0;
+        IExec->ReplyMsg((struct Message *)req);
+    }
+    IExec->Permit();
+}
+
 /* Helper: inline reply for quick commands */
 static void inline_reply(struct ExecIFace *IExec, struct IOStdReq *ioreq)
 {
@@ -89,14 +155,7 @@ void _manager_BeginIO(struct DeviceManagerInterface *Self, struct IOStdReq *iore
             inline_reply(IExec, ioreq);
             return;
         }
-        /* Only one slot: release any previously held request so its
-         * owner isn't orphaned by a silent overwrite. */
-        if (unit->changeint_req) {
-            unit->changeint_req->io_Error = IOERR_ABORTED;
-            IExec->ReplyMsg((struct Message *)unit->changeint_req);
-        }
-        unit->changeint_req = ioreq;
-        ioreq->io_Flags &= ~IOF_QUICK;
+        hold_request(IExec, unit, ioreq);
         return; /* Do NOT reply */
 
     case TD_REMOVE:
@@ -105,19 +164,18 @@ void _manager_BeginIO(struct DeviceManagerInterface *Self, struct IOStdReq *iore
             inline_reply(IExec, ioreq);
             return;
         }
-        if (unit->remove_req) {
-            unit->remove_req->io_Error = IOERR_ABORTED;
-            IExec->ReplyMsg((struct Message *)unit->remove_req);
-        }
-        unit->remove_req = ioreq;
-        ioreq->io_Flags &= ~IOF_QUICK;
-        return; /* Do NOT reply — replied on close/expunge */
+        hold_request(IExec, unit, ioreq);
+        return; /* Do NOT reply */
 
     case TD_REMCHANGEINT:
-        if (unit && unit->changeint_req) {
-            unit->changeint_req->io_Error = 0;
-            IExec->ReplyMsg((struct Message *)unit->changeint_req);
-            unit->changeint_req = NULL;
+        /* Normally this is the very request that was added (trackdisk
+         * autodoc): it then completes once, as this command. */
+        if (unit && !unhold_request(IExec, unit, ioreq)) {
+            struct IOStdReq *held = unhold_by_data(IExec, unit, ioreq->io_Data);
+            if (held) {
+                held->io_Error = 0;
+                IExec->ReplyMsg((struct Message *)held);
+            }
         }
         ioreq->io_Error = 0;
         inline_reply(IExec, ioreq);
@@ -267,6 +325,25 @@ void _manager_BeginIO(struct DeviceManagerInterface *Self, struct IOStdReq *iore
         inline_reply(IExec, ioreq);
         return;
 
+#ifdef DEBUG
+    case NSCMD_NVME_TESTFAULT:
+        /* tests/regress_nvme.c: provoke the failures that recovery is for. */
+        if (!unit) {
+            ioreq->io_Error = IOERR_OPENFAIL;
+        } else if (ioreq->io_Offset == NVME_FAULT_DISABLE) {
+            ULONG cc = nvme_r32(unit->ctrl->iobase + NVME_REG_CC);
+            nvme_w32(unit->ctrl->iobase + NVME_REG_CC, cc & ~NVME_CC_EN);
+        } else if (ioreq->io_Offset == NVME_FAULT_LOSE) {
+            unit->fault_lose = TRUE;
+        } else if (ioreq->io_Offset == NVME_FAULT_BUSY) {
+            unit->fault_disable = TRUE;
+        } else {
+            ioreq->io_Error = IOERR_NOCMD;
+        }
+        inline_reply(IExec, ioreq);
+        return;
+#endif
+
     case NSCMD_TD_ADDSTATCALLBACK:
     case NSCMD_TD_REMSTATCALLBACK:
         /* Callback mechanism is declared for wire-compatibility with
@@ -291,7 +368,16 @@ LONG _manager_AbortIO(struct DeviceManagerInterface *Self, struct IOStdReq *iore
     struct ExecIFace *IExec   = libBase->IExec;
     struct NVMeUnit  *unit    = (struct NVMeUnit *)ioreq->io_Unit;
 
-    if (!unit || !unit->io_port)
+    if (!unit || unit == (struct NVMeUnit *)-1)
+        return IOERR_NOCMD;
+
+    if (unhold_request(IExec, unit, ioreq)) {
+        ioreq->io_Error = IOERR_ABORTED;
+        IExec->ReplyMsg((struct Message *)ioreq);
+        return 0;
+    }
+
+    if (!unit->io_port)
         return IOERR_NOCMD;
 
     IExec->Forbid();

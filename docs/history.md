@@ -1,5 +1,71 @@
 # nvme.device — Changelog
 
+## Session 17 — 2026-12-23 — v1.71
+
+### Review against the e1000e and virtio-scsi drivers
+
+Every source file compared with the Rust drivers `../e1000e` and
+`../../VirtioRust/drivers/virtio-scsi` and the SDK autodocs.
+`tests/regress_nvme.c` (new) covers what can be shown on QEMU; on v1.70 it
+failed 7 of its first 12 checks.
+
+**Failed on v1.70 (`regress_nvme`), pass on v1.71**
+
+- `TD_FORMAT64`, `NSCMD_TD_FORMAT64` and `NSCMD_ETD_FORMAT64` ignored the
+  high half of the offset: a format above 4 GiB overwrote the block 4 GiB
+  lower.  Silent data corruption.
+- A second `TD_ADDCHANGEINT` threw out the first client's request, and
+  `TD_REMCHANGEINT` with the added request replied it twice.  Held
+  requests are now a list, and `AbortIO` finds them.
+- Sense data was written although `SCSIF_AUTOSENSE` was not set.
+
+**Found by reading, not reproduced on v1.70**
+
+- *Timeouts.*  A command that never completed kept its slot for ever while
+  its buffer went back to the caller, with the controller still free to
+  write to it.  Now: Abort after 30 s, 5 s grace, then a controller reset.
+  Buffers are released only once DMA has stopped; interrupted requests fail
+  with an error; every unit task rebuilds its own queues.  After 3 resets
+  in a row without a completed command the controller is given up and all
+  transfers fail at once.
+- *Lifecycle.*  Two tasks opening a unit together could start two unit
+  tasks (`open_lock`).  The unit task now runs for good once started, so
+  the driver cannot be expunged after the first Open.
+- *Boot layout.*  68k jump table, writable Resident and tables, and
+  `io_Unit` starts with a valid message port, as in the shipping drivers.
+- *Interrupts.*  The published CQ position moved ahead of the doorbell, so
+  the ISR could miss its own interrupt; admin completions woke unit tasks
+  for nothing; INTx was enabled even with no interrupt server.
+- *Transfers.*  Buffers that are not 4-byte aligned were given to the
+  controller, which PRPs do not allow; they are bounced now.  Range and
+  alignment are checked for the whole request before anything is written.
+  Flush waits for this unit's writes in flight.
+- *Init and errors.*  DMA is stopped before queue memory is freed;
+  namespaces with metadata or an unusable block size are refused; an MDTS
+  overflow is clamped; UNMAP, MODE and LOG SENSE check their lengths; the
+  time base speed is read from exec, not assumed equal to the E-clock.
+
+**Tested on QEMU** (snapshots, two controllers, three namespaces)
+
+| Machine | Driver | Result |
+|---|---|---|
+| Pegasos2 | debug | test/stress/regress pass on all units; `reset`, `lost`, `burst`, `dead`, `admin` pass |
+| Pegasos2 | release | regress (unit 0), test (unit 1), stress (unit 2) pass |
+| Pegasos2, no NVMe device | debug | Init aborts, system boots |
+| AmigaOne | debug | regress and test (unit 0), stress (units 1, 2), `burst`, `lost` pass |
+| Sam460ex (bboot) | debug | units found, IRQ-driven reads work; no MCPd on the image, so no test programs |
+
+The Sam460ex image raises alert 00088035 from `hid.usbfd` during boot; it
+does the same with v1.70.
+
+`stress_nvme` reported corruption for more than 4 rounds: the test compared
+with round 0 data that later rounds had rewritten.  Fixed in the test.
+
+**Not tested:** real hardware, 68k callers of the jump table, throughput
+against v1.70.  QEMU has no caches and accepts misaligned PRPs, so those
+two rest on the specifications.  SCSI READ/WRITE through `HD_SCSICMD` is
+still not supported.
+
 ## Session 16 — 2026-09-03 — v1.70
 
 ### Full code review, QEMU investigation, and the fixes

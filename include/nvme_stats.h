@@ -28,11 +28,9 @@
 #include <exec/types.h>
 #include <exec/execbase.h>
 
-/* PPC Time Base Register read.  A 64-bit monotonic tick counter with
- * frequency equal to ExecBase->ex_EClockFrequency.  Avoids the cost
- * of going through timer.device's ITimer->ReadEClock on the hot path
- * and — crucially — avoids pulling the timer interface into the ISR
- * context. */
+/* PPC Time Base Register read: a 64-bit monotonic tick counter.  Avoids
+ * the cost of going through timer.device on the hot path and avoids
+ * pulling the timer interface into the ISR context. */
 static inline uint64 nvme_read_tbr(void)
 {
     uint32 hi, lo, hi2;
@@ -44,10 +42,12 @@ static inline uint64 nvme_read_tbr(void)
     return ((uint64)hi << 32) | (uint64)lo;
 }
 
+/* Time base ticks per second: GetCPUInfo's GCIT_TimeBaseSpeed, read once
+ * in _manager_Init (driver only; tools use ns_eclock_freq). */
+extern uint32 nvme_tb_hz;
 static inline uint32 nvme_eclock_freq(void)
 {
-    struct ExecBase *SysBase = *(struct ExecBase **)4;
-    return SysBase->ex_EClockFrequency;
+    return nvme_tb_hz;
 }
 
 #define NVME_STATS_VERSION   1
