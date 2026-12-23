@@ -32,7 +32,7 @@ failed 7 of its first 12 checks.
   tasks (`open_lock`).  The unit task now runs for good once started, so
   the driver cannot be expunged after the first Open.
 - *Boot layout.*  68k jump table, writable Resident and tables, and
-  `io_Unit` starts with a valid message port, as in the shipping drivers.
+  `io_Unit` starts with a valid message port, all as in virtio-scsi.
 - *Interrupts.*  The published CQ position moved ahead of the doorbell, so
   the ISR could miss its own interrupt; admin completions woke unit tasks
   for nothing; INTx was enabled even with no interrupt server.
@@ -58,11 +58,15 @@ failed 7 of its first 12 checks.
 The Sam460ex image raises alert 00088035 from `hid.usbfd` during boot; it
 does the same with v1.70.
 
+Also on Pegasos2: a unit first opened after its controller had been reset,
+by two programs at once, rebuilds its queues and works.
+
 `stress_nvme` reported corruption for more than 4 rounds: the test compared
 with round 0 data that later rounds had rewritten.  Fixed in the test.
 
-**Not tested:** real hardware, 68k callers of the jump table, throughput
-against v1.70.  QEMU has no caches and accepts misaligned PRPs, so those
+**Not tested:** real hardware; 68k callers of the jump table; polling mode
+(no interrupt); an Abort the controller accepts (QEMU declines them all);
+throughput against v1.70.  QEMU has no caches and accepts misaligned PRPs, so those
 two rest on the specifications.  SCSI READ/WRITE through `HD_SCSICMD` is
 still not supported.
 

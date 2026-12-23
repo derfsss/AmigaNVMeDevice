@@ -365,7 +365,7 @@ include/
   nvme_device.h      — NVMeBase, NVMeController, NVMeUnit, NVMeInflight + nvme_r32/nvme_w32
   nvme_admin.h       — Admin command prototypes (all take NVMeController *)
   nvme_init.h        — InitNVMe / CleanupNVMe
-  nvme_io.h          — NVMeIO_Submit / Flush / Harvest
+  nvme_io.h          — NVMeIO_SubmitNoRing / RingSQ / Harvest / Watchdog
   nvme_irq.h         — InstallNVMeInterrupt / RemoveNVMeInterrupt
   nvme_stats.h       — Wire NVMeStats + in-driver NVMeUnitStats + TBR helpers
   nvme_status.h      — NVMe_StatusToIOErr / StatusDescribe
