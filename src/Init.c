@@ -221,6 +221,7 @@ struct Library *_manager_Init(struct Library *library, BPTR seglist, struct Inte
                 " %lu unit(s) online; interrupts armed at first Open\n",
          devBase->num_controllers, devBase->num_global_units);
     nvme_mount_base = devBase;       /* for the mount Resident (mount.c) */
+    NVMe_AnnounceAtInit(iexec, devBase);   /* only when loaded from disk */
     return (struct Library *)devBase;
 
 err:

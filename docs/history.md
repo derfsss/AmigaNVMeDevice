@@ -83,9 +83,21 @@ usbsys (-48), the boot menu (-50) and strap (-60).
   that a MountList or a Mount command also mounts is now mounted twice.
   Neither was tried.  The X1000 boot hang (Session 15) is the case to
   watch for the first.
-- Not tried: a machine without diskboot.kmod or without a VirtIO SCSI
-  controller; two namespaces; GPT; a controller that does not answer (the
-  10 s time-out never ran).
+- *Loaded from DEVS: the device was never initialised.*  The first form
+  had two separate static Residents, and the compiler put the mount
+  Resident first in the file.  A disk loader initialises the first one
+  only, so `OpenDevice` failed (found on the Pegasos2 clone, where the
+  Kickstart archive could not be changed).  Both now sit in one object,
+  the device first.  Loaded that way the mount Resident never runs, so
+  Init announces as well: it finds no mounter in a Kickstart and does
+  nothing there; from DEVS: it is the announce, without a wait.
+- As Kickstart module, the final release build boots the system from the
+  NVMe partition both without and with the `diskboot.config` line (QEMU
+  Sam460ex).
+- Not tried: a machine without diskboot.kmod; two namespaces; GPT; a
+  controller that does not answer (the 10 s time-out never ran).  The
+  Pegasos2 run below had no VirtIO SCSI controller, but was not a boot
+  from a Kickstart module.
 
 **New: transfers through `HD_SCSICMD`**
 
@@ -141,6 +153,17 @@ second namespace on this machine).  The build with the name hint: MBR
 disk `NVME0:`; release driver, RDB disk, `NV0:` mounted once, `m68kdev`
 14/14.
 
+The final build (Residents in one object), debug driver, devhub clones
+with a 1 GiB NVMe disk:
+
+| Machine | How loaded | Result |
+|---|---|---|
+| QEMU Pegasos2 | DEVS:, at the first `OpenDevice` | Init announces, "Mounter Task" opens the unit; `m68k_nvme` 10/10, `regress_nvme` 30/30, `stress_nvme` 22/22, `test_nvme` 25/25, `reset`, `lost` |
+| QEMU AmigaOne | Kickstart module, no `diskboot.config` line | mount Resident announces, `NV0:` appears (unformatted partition); the same suites with the same counts |
+
+The counts are lower than on the Sam460ex because the checks above 4 GiB
+are skipped on a 1 GiB disk.  No filesystem was put on these two disks.
+
 `m68k_nvme` on v1.71: the three exec calls pass, `jsr -30(a6)` crashes.
 `burst` and `admin` had not run on a Sam460ex before; they need a second
 namespace on the same controller.
@@ -150,7 +173,8 @@ that is in use, they overwrite its blocks (SFS then reports a block id
 error: seen here, and traced to the 6 MiB pattern `test_nvme` writes at
 1 MiB); restore the image afterwards, and do filesystem tests first.
 
-**Not tested:** real hardware; Pegasos2 and AmigaOne with this version; a
+**Not tested:** real hardware; a filesystem or a boot from NVMe on
+Pegasos2 and AmigaOne with this version (raw I/O only, see above); a
 compiled 68k program (the caller is hand-assembled 68k code run through
 `IExec->Emulate`); a real SCSI-direct filesystem or tool on the new
 READ/WRITE commands; polling mode.

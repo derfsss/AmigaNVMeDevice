@@ -150,10 +150,18 @@ static struct TagItem dev_init_tags[] = {
  * before the USB stack (-48), the boot menu (-50) and strap (-60). */
 #define NVME_MOUNT_PRI  (-47)
 
-static struct Resident dev_res __attribute__((used, aligned(4))) = {
+/* Both Residents in one object, the device first: a loader that takes
+ * the first Resident of a file (DEVS:nvme.device opened after the boot)
+ * must find the device.  As two separate statics the compiler put the
+ * mount Resident first, and the device was never initialised. */
+static struct {
+    struct Resident dev;
+    struct Resident mount;
+} nvme_res __attribute__((used, aligned(4))) = {
+  {
     RTC_MATCHWORD,
-    (struct Resident *)&dev_res,
-    (struct Resident *)(&dev_res + 1),
+    (struct Resident *)&nvme_res.dev,
+    (struct Resident *)(&nvme_res.dev + 1),
     RTF_NATIVE | RTF_COLDSTART | RTF_AUTOINIT,
     DEVVER,
     NT_DEVICE,
@@ -165,16 +173,15 @@ static struct Resident dev_res __attribute__((used, aligned(4))) = {
     DEVNAME,
     DEVVERSIONSTRING,
     (APTR)dev_init_tags
-};
-
-/* The second Resident: runs NVMe_MountInit (mount.c) once
- * mounter.library exists and before the boot menu and strap pick a
- * boot volume (priorities -50 and below).  Not a library: rt_Init is a
- * plain function and nothing is added to a system list. */
-static struct Resident mount_res __attribute__((used, aligned(4))) = {
+  },
+  /* The second Resident: runs NVMe_MountInit (mount.c) once
+   * mounter.library exists and before the boot menu and strap pick a
+   * boot volume (priorities -50 and below).  Not a library: rt_Init is a
+   * plain function and nothing is added to a system list. */
+  {
     RTC_MATCHWORD,
-    (struct Resident *)&mount_res,
-    (struct Resident *)(&mount_res + 1),
+    (struct Resident *)&nvme_res.mount,
+    (struct Resident *)(&nvme_res.mount + 1),
     RTF_NATIVE | RTF_COLDSTART,
     DEVVER,
     NT_UNKNOWN,
@@ -182,6 +189,7 @@ static struct Resident mount_res __attribute__((used, aligned(4))) = {
     DEVNAME " mount",
     DEVVERSIONSTRING,
     (APTR)NVMe_MountInit
+  }
 };
 
 /* Prevent execution as a shell command */

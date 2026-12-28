@@ -336,6 +336,7 @@ struct NVMeBase {
  * mounter.library once that exists. */
 extern struct NVMeBase *nvme_mount_base;
 APTR NVMe_MountInit(APTR dummy, BPTR seglist, struct ExecBase *sysbase);
+void NVMe_AnnounceAtInit(struct ExecIFace *IExec, struct NVMeBase *devBase);
 
 struct Library      *_manager_Init(struct Library *library, BPTR seglist, struct Interface *exec);
 LONG                 _manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,

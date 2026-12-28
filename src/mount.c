@@ -122,30 +122,28 @@ static void wait_for_mounter(struct ExecIFace *IExec)
     if (port) IExec->FreeSysObject(ASOT_PORT, port);
 }
 
-/* rt_Init of the "nvme.device mount" Resident (RTF_NATIVE, no AUTOINIT):
- * APTR RT_INIT(void *base, ULONG segList, struct Library *ExecBase). */
-APTR NVMe_MountInit(APTR dummy, BPTR seglist, struct ExecBase *sysbase)
+/* Announce every unit that nobody has taken yet.  hold: wait for the
+ * mounter's hooks (the boot must not go on before the boot nodes exist). */
+static void announce_units(struct ExecIFace *IExec, struct NVMeBase *devBase,
+                           BOOL hold)
 {
-    struct ExecIFace *IExec = (struct ExecIFace *)sysbase->MainInterface;
-    struct NVMeBase  *devBase = nvme_mount_base;
-    (void)dummy; (void)seglist;
-
     if (!devBase || devBase->num_global_units == 0)
-        return NULL;                 /* no controller: Init gave up */
+        return;                      /* no controller: Init gave up */
 
     struct Library      *MounterBase = IExec->OpenLibrary("mounter.library", 0);
     struct MounterIFace *IMounter    = MounterBase ?
         (struct MounterIFace *)IExec->GetInterface(MounterBase, "main", 1, NULL)
                                                   : NULL;
     if (!IMounter) {
-        DPRINTF(IExec, "[nvme.device:mount] no mounter.library:"
-                       " partitions need Kickstart/diskboot.config\n");
+        if (hold)
+            DPRINTF(IExec, "[nvme.device:mount] no mounter.library:"
+                           " partitions need Kickstart/diskboot.config\n");
         if (MounterBase)
             IExec->CloseLibrary(MounterBase);
-        return NULL;
+        return;
     }
 
-    LONG sigbit = IExec->AllocSignal(-1);
+    LONG sigbit = hold ? IExec->AllocSignal(-1) : -1;
 
     IExec->Forbid();
     mount_pending = 0;
@@ -208,5 +206,25 @@ APTR NVMe_MountInit(APTR dummy, BPTR seglist, struct ExecBase *sysbase)
 
     IExec->DropInterface((struct Interface *)IMounter);
     IExec->CloseLibrary(MounterBase);
+}
+
+/* rt_Init of the "nvme.device mount" Resident (RTF_NATIVE, no AUTOINIT):
+ * APTR RT_INIT(void *base, ULONG segList, struct Library *ExecBase). */
+APTR NVMe_MountInit(APTR dummy, BPTR seglist, struct ExecBase *sysbase)
+{
+    (void)dummy; (void)seglist;
+    announce_units((struct ExecIFace *)sysbase->MainInterface,
+                   nvme_mount_base, TRUE);
     return NULL;
+}
+
+/* Called at the end of Init.  In a Kickstart the mounter does not exist
+ * yet and this does nothing.  When the driver is loaded from DEVS: after
+ * the boot, the mount Resident never runs (a disk loader initialises one
+ * Resident only), the mounter is there, and this is the announce.  It
+ * does not wait: the mounter opens the device, which cannot finish
+ * before Init has returned. */
+void NVMe_AnnounceAtInit(struct ExecIFace *IExec, struct NVMeBase *devBase)
+{
+    announce_units(IExec, devBase, FALSE);
 }
