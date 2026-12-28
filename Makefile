@@ -71,6 +71,7 @@ DBG_STATS  = $(BUILD_DIR)/nvme_stats.debug
 REL_STRESS = $(BUILD_DIR)/stress_nvme
 REL_PERSIST = $(BUILD_DIR)/persist_nvme
 REL_REGRESS = $(BUILD_DIR)/regress_nvme
+REL_M68K   = $(BUILD_DIR)/m68k_nvme
 
 DEPLOY_DIR ?= ./deploy
 
@@ -100,7 +101,7 @@ DBG_OBJ = $(patsubst src/%.c, $(DBG_DIR)/%.o, $(SRC))
 # Default target builds both flavours so you always get a matched pair.
 all: release debug
 
-release: $(REL_TARGET) $(REL_TEST) $(REL_STATS) $(REL_STRESS) $(REL_PERSIST) $(REL_REGRESS)
+release: $(REL_TARGET) $(REL_TEST) $(REL_STATS) $(REL_STRESS) $(REL_PERSIST) $(REL_REGRESS) $(REL_M68K)
 
 debug: $(DBG_TARGET) $(DBG_TEST) $(DBG_STATS)
 
@@ -125,6 +126,10 @@ $(REL_PERSIST): tests/persist_nvme.c $(REL_TARGET)
 	$(CC) $(COMMON_CFLAGS) $< -o $@ -lauto
 
 $(REL_REGRESS): tests/regress_nvme.c $(REL_TARGET)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(COMMON_CFLAGS) $< -o $@ -lauto
+
+$(REL_M68K): tests/m68k_nvme.c $(REL_TARGET)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(COMMON_CFLAGS) $< -o $@ -lauto
 

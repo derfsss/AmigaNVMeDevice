@@ -38,8 +38,13 @@
 #include <exec/exec.h>
 #include <expansion/pci.h>
 
-struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,
-                               ULONG unitNum, ULONG flags)
+/* Returns io_Error, 0 for success.  The SDK now declares Open as VOID, but
+ * it used to return the error, and diskcache.library 3.30 still goes by
+ * that: for a native device it calls this vector itself, with a second
+ * request, and gives the device up if the result is not 0.  Up to v1.71 we
+ * returned the device base, so DiskCache never cached an nvme.device unit. */
+LONG _manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,
+                   ULONG unitNum, ULONG flags)
 {
     struct NVMeBase *devBase = (struct NVMeBase *)Self->Data.LibBase;
     struct NVMeUnit *unit;
@@ -58,6 +63,15 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
                 flags);
     }
 #endif
+
+    /* "New devices should always check the mn_Length field and refuse to
+     * open when its smaller than the minimum required" (exec OpenDevice).
+     * 0 is let through: a request built by hand often leaves it unset. */
+    if (ioreq->io_Message.mn_Length != 0 &&
+        ioreq->io_Message.mn_Length < sizeof(struct IOStdReq)) {
+        ioreq->io_Error = IOERR_BADLENGTH;
+        goto bailout;
+    }
 
     if (unitNum >= devBase->num_global_units) {
         ioreq->io_Error = IOERR_OPENFAIL;
@@ -107,12 +121,12 @@ struct NVMeBase *_manager_Open(struct DeviceManagerInterface *Self, struct IOStd
 
     devBase->dev_Base.dd_Library.lib_Flags &= ~LIBF_DELEXP;
     devBase->IExec->ReleaseSemaphore(&devBase->open_lock);
-    return devBase;
+    return 0;
 
 bailout:
     devBase->IExec->ReleaseSemaphore(&devBase->open_lock);
     ioreq->io_Unit   = (struct Unit *)-1;
     ioreq->io_Device = (struct Device *)-1;
     devBase->dev_Base.dd_Library.lib_OpenCnt--;
-    return NULL;
+    return ioreq->io_Error;
 }

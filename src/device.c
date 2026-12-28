@@ -17,11 +17,12 @@
  * filesystem's jsr -30(a6) (BeginIO) goes through an entry nobody filled.
  *
  * _start exists only so the binary can survive being double-clicked —
- * it returns 0 immediately rather than jumping into random driver code.
+ * it prints a line and fails rather than jumping into random driver code.
  */
 
 #include "version.h"
 #include "nvme_device.h"
+#include <exec/emulation.h>
 #include <exec/exectags.h>
 #include <exec/interfaces.h>
 #include <exec/resident.h>
@@ -67,14 +68,72 @@ static const char verstag[] __attribute__((used)) = "\0$VER: " DEVVERSIONSTRING;
 
 extern struct Library *_manager_Init(struct Library *library, BPTR seglist, struct Interface *exec);
 
-/* The 68k jump table, offsets -6 .. -36 (exec/MakeFunctions; -1 ends it). */
+/*
+ * The 68k jump table, offsets -6 .. -36 (exec/MakeFunctions; -1 ends it).
+ *
+ * A 68k caller arrives with its arguments in 68k registers, so an entry
+ * cannot be the native function itself: up to v1.71 it was, and a
+ * jsr -30(a6) crashed inside _manager_BeginIO.  Each entry is a
+ * struct EmuTrap, which makes the emulator call a native function with
+ * the 68k register array; that function takes the arguments out and calls
+ * the interface.  Same as SDK/Documentation/Tools/FDTrans/devStdVec.c and
+ * the shipping disk drivers.  tests/m68k_nvme.c exercises all of it.
+ */
+static struct DeviceManagerInterface *stub_iface(ULONG *regs)
+{
+    struct Library *base = (struct Library *)regs[REG68K_A6 / 4];
+    struct ExtendedLibrary *ext =
+        (struct ExtendedLibrary *)((ULONG)base + base->lib_PosSize);
+
+    return ext->IDevice ? ext->IDevice
+                        : (struct DeviceManagerInterface *)ext->ILibrary;
+}
+
+static ULONG stub_Open(ULONG *regs)
+{
+    return (ULONG)_manager_Open(stub_iface(regs),
+                                (struct IOStdReq *)regs[REG68K_A1 / 4],
+                                regs[REG68K_D0 / 4], regs[REG68K_D1 / 4]);
+}
+
+static ULONG stub_Close(ULONG *regs)
+{
+    return (ULONG)_manager_Close(stub_iface(regs),
+                                 (struct IOStdReq *)regs[REG68K_A1 / 4]);
+}
+
+/* 68k code has no business unloading a native driver. */
+static ULONG stub_Null(ULONG *regs)
+{
+    (void)regs;
+    return 0;
+}
+
+static ULONG stub_BeginIO(ULONG *regs)
+{
+    _manager_BeginIO(stub_iface(regs), (struct IOStdReq *)regs[REG68K_A1 / 4]);
+    return 0;
+}
+
+static ULONG stub_AbortIO(ULONG *regs)
+{
+    return (ULONG)_manager_AbortIO(stub_iface(regs),
+                                   (struct IOStdReq *)regs[REG68K_A1 / 4]);
+}
+
+static struct EmuTrap trap_Open    = {TRAPINST, TRAPTYPE, stub_Open};
+static struct EmuTrap trap_Close   = {TRAPINST, TRAPTYPE, stub_Close};
+static struct EmuTrap trap_Null    = {TRAPINST, TRAPTYPE, stub_Null};
+static struct EmuTrap trap_BeginIO = {TRAPINST, TRAPTYPE, stub_BeginIO};
+static struct EmuTrap trap_AbortIO = {TRAPINST, TRAPTYPE, stub_AbortIO};
+
 static APTR dev_vectors_68k[] = {
-    (APTR)_manager_Open,     /* -6  */
-    (APTR)_manager_Close,    /* -12 */
-    (APTR)_manager_Expunge,  /* -18 */
-    (APTR)NULL,              /* -24 reserved */
-    (APTR)_manager_BeginIO,  /* -30 */
-    (APTR)_manager_AbortIO,  /* -36 */
+    (APTR)&trap_Open,     /* -6  */
+    (APTR)&trap_Close,    /* -12 */
+    (APTR)&trap_Null,     /* -18 Expunge */
+    (APTR)&trap_Null,     /* -24 reserved */
+    (APTR)&trap_BeginIO,  /* -30 */
+    (APTR)&trap_AbortIO,  /* -36 */
     (APTR)-1
 };
 
@@ -96,8 +155,9 @@ static struct Resident dev_res __attribute__((used, aligned(4))) = {
     NT_DEVICE,
     /* Resident priority 0 matches the system disk drivers (e.g.
      * disk.device): it lets diskboot.kmod evaluate us as a boot-drive
-     * candidate.  mounter.library is initialised ahead of us, so it is
-     * already resident by the time we come up. */
+     * candidate.  mounter.library comes up later (priority -45 in
+     * Kickstart 54.57), so the announce in DiscoverUnits usually finds
+     * no mounter and partitions are found through diskboot.config. */
     0,
     DEVNAME,
     DEVVERSIONSTRING,

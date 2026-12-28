@@ -10,10 +10,10 @@
  *       ever touching the unit task.
  *
  *   Held commands
- *       TD_ADDCHANGEINT and TD_REMOVE put the IORequest on the unit's
- *       held list (any number of clients) and are NOT replied: fixed
- *       media never changes.  TD_REMCHANGEINT, AbortIO or the last close
- *       hands them back.
+ *       TD_ADDCHANGEINT puts the IORequest on the unit's held list (any
+ *       number of clients) and is NOT replied: fixed media never
+ *       changes.  TD_REMCHANGEINT, AbortIO or the last close hands it
+ *       back.  TD_REMOVE completes at once.
  *
  *   Async I/O commands
  *       CMD_READ/WRITE/UPDATE, their TD_*64 and NSCMD_* variants, and
@@ -164,8 +164,13 @@ void _manager_BeginIO(struct DeviceManagerInterface *Self, struct IOStdReq *iore
             inline_reply(IExec, ioreq);
             return;
         }
-        hold_request(IExec, unit, ioreq);
-        return; /* Do NOT reply */
+        /* The old single-client way to install a change handler: the
+         * original trackdisk.device records io_Data and completes at once,
+         * so a caller may well DoIO() it.  Nothing here ever changes, so
+         * there is nothing to record. */
+        ioreq->io_Error = 0;
+        inline_reply(IExec, ioreq);
+        return;
 
     case TD_REMCHANGEINT:
         /* Normally this is the very request that was added (trackdisk
@@ -314,15 +319,16 @@ void _manager_BeginIO(struct DeviceManagerInterface *Self, struct IOStdReq *iore
         return;
 
     case NSCMD_NVME_GETSTATS:
-        /* Synchronous stats snapshot — safe to service inline because
-         * the snapshot copy is O(1) and doesn't touch any queues. */
-        if (!unit) {
+        /* Goes to the unit task: a stale SMART cache makes the snapshot
+         * issue an admin command, which may take seconds and must not
+         * run in whatever context called BeginIO. */
+        if (!unit || !unit->io_port) {
             ioreq->io_Error = IOERR_OPENFAIL;
             inline_reply(IExec, ioreq);
             return;
         }
-        NVMe_HandleGetStats(libBase, unit, ioreq);
-        inline_reply(IExec, ioreq);
+        ioreq->io_Flags &= ~IOF_QUICK;
+        IExec->PutMsg(unit->io_port, (struct Message *)ioreq);
         return;
 
 #ifdef DEBUG

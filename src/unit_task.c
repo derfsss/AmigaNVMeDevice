@@ -126,6 +126,10 @@ static ULONG fmt_ulong(UBYTE *dst, ULONG v)
     return n;
 }
 
+static void scsi_read_write(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                            struct IOStdReq *ioreq, BOOL is_write);
+static void scsi_verify(struct NVMeUnit *unit, struct IOStdReq *ioreq);
+
 static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
                             struct IOStdReq *ioreq)
 {
@@ -277,6 +281,50 @@ static void handle_scsi_cmd(struct NVMeBase *devBase, struct NVMeUnit *unit,
         scsi_respond(ioreq, resp, sizeof(resp), alloc_len);
         return;
     }
+
+    case 0x03: { /* REQUEST SENSE: every error here is reported with the
+                  * command that caused it (auto-sense or not at all), so
+                  * there is never deferred sense to hand out. */
+        UBYTE resp[18];
+        memset(resp, 0, sizeof(resp));
+        resp[0] = 0x70;     /* current error, fixed format */
+        resp[7] = 10;       /* additional sense length */
+        if (!scsiCmd->scsi_Data) {
+            scsiCmd->scsi_Status = 2;
+            fill_auto_sense(scsiCmd, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
+            ioreq->io_Error = HFERR_BadStatus;
+            return;
+        }
+        scsi_respond(ioreq, resp, sizeof(resp), scsiCmd->scsi_Command[4]);
+        return;
+    }
+
+    case 0x1B:  /* START STOP UNIT: nothing spins, nothing ejects */
+    case 0x1E:  /* PREVENT ALLOW MEDIUM REMOVAL: the medium is fixed */
+        scsiCmd->scsi_Status = 0;
+        ioreq->io_Actual = 0;
+        ioreq->io_Error  = 0;
+        return;
+
+    case 0x2F:  /* VERIFY (10) */
+    case 0xAF:  /* VERIFY (12) */
+    case 0x8F:  /* VERIFY (16) */
+        scsi_verify(unit, ioreq);
+        return;
+
+    case 0x08:  /* READ (6)  */
+    case 0x28:  /* READ (10) */
+    case 0xA8:  /* READ (12) */
+    case 0x88:  /* READ (16) */
+        scsi_read_write(devBase, unit, ioreq, FALSE);
+        return;
+
+    case 0x0A:  /* WRITE (6)  */
+    case 0x2A:  /* WRITE (10) */
+    case 0xAA:  /* WRITE (12) */
+    case 0x8A:  /* WRITE (16) */
+        scsi_read_write(devBase, unit, ioreq, TRUE);
+        return;
 
     case 0x4D:  /* LOG SENSE */
         NVMe_SCSI_HandleLogSense(devBase, unit, ioreq);
@@ -481,6 +529,167 @@ static LONG submit_waiting(struct NVMeBase *devBase, struct NVMeUnit *unit,
     return rc;
 }
 
+/* Transfer `length` bytes at `offset`, one command after the other, and
+ * wait for each.  Returns 0 or the io_Error; *done_out is what arrived. */
+static LONG transfer_sync(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                          struct IOStdReq *ioreq, BOOL is_write,
+                          uint64 offset, UBYTE *data, ULONG length,
+                          ULONG *done_out)
+{
+    ULONG max_chunk = unit->ctrl->max_transfer_bytes;
+    ULONG done      = 0;
+    LONG  err       = 0;
+
+    /* As in dispatch_rw: an unaligned buffer can only be bounced. */
+    if (((ULONG)data & 3) != 0 && max_chunk > NVME_BOUNCE_SIZE)
+        max_chunk = NVME_BOUNCE_SIZE;
+
+    while (done < length) {
+        ULONG chunk = length - done;
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+
+        LONG rc = submit_waiting(devBase, unit, ioreq, is_write,
+                                 offset + done, data + done, chunk, TRUE);
+        if (rc < 0) {
+            err = ioreq->io_Error ? ioreq->io_Error : TDERR_NotSpecified;
+            break;
+        }
+        LONG slot = rc - 1;
+        NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot);
+        err = unit->inflight[slot].result;
+        if (err != 0)
+            break;
+        done += chunk;
+    }
+    *done_out = done;
+    return err;
+}
+
+/* READ and WRITE (6/10/12/16) through HD_SCSICMD: what a filesystem or a
+ * partitioning tool falls back to when it does not trust TD64 or NSD.
+ * DPO and FUA are ignored; a caller that needs the data on the medium
+ * sends SYNCHRONIZE CACHE, as with every other write here. */
+static void scsi_read_write(struct NVMeBase *devBase, struct NVMeUnit *unit,
+                            struct IOStdReq *ioreq, BOOL is_write)
+{
+    struct SCSICmd *scsi = (struct SCSICmd *)ioreq->io_Data;
+    const UBYTE    *cdb  = (const UBYTE *)scsi->scsi_Command;
+    uint64 lba;
+    uint64 nblk;
+
+    switch (cdb[0] >> 5) {
+    case 0:     /* 6 bytes: 21-bit LBA, a count of 0 means 256 */
+        lba  = ((ULONG)(cdb[1] & 0x1F) << 16) | ((ULONG)cdb[2] << 8) | cdb[3];
+        nblk = cdb[4] ? cdb[4] : 256;
+        break;
+    case 1:     /* 10 bytes */
+        lba  = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) |
+               ((ULONG)cdb[4] << 8)  |  (ULONG)cdb[5];
+        nblk = ((ULONG)cdb[7] << 8) | cdb[8];
+        break;
+    case 5:     /* 12 bytes */
+        lba  = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) |
+               ((ULONG)cdb[4] << 8)  |  (ULONG)cdb[5];
+        nblk = ((ULONG)cdb[6] << 24) | ((ULONG)cdb[7] << 16) |
+               ((ULONG)cdb[8] << 8)  |  (ULONG)cdb[9];
+        break;
+    default:    /* 16 bytes */
+        lba  = ((uint64)cdb[2] << 56) | ((uint64)cdb[3] << 48) |
+               ((uint64)cdb[4] << 40) | ((uint64)cdb[5] << 32) |
+               ((uint64)cdb[6] << 24) | ((uint64)cdb[7] << 16) |
+               ((uint64)cdb[8] << 8)  |  (uint64)cdb[9];
+        nblk = ((ULONG)cdb[10] << 24) | ((ULONG)cdb[11] << 16) |
+               ((ULONG)cdb[12] << 8)  |  (ULONG)cdb[13];
+        break;
+    }
+
+    /* Whole request checked before anything moves. */
+    if (lba > unit->total_blocks || nblk > unit->total_blocks - lba) {
+        scsi->scsi_Status = 2;
+        fill_auto_sense(scsi, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+        return;
+    }
+    if (nblk == 0) {            /* legal: no data is transferred */
+        scsi->scsi_Status = 0;
+        ioreq->io_Actual  = 0;
+        ioreq->io_Error   = 0;
+        return;
+    }
+    uint64 bytes = nblk << unit->block_shift;
+    if (!scsi->scsi_Data || bytes > scsi->scsi_Length) {
+        scsi->scsi_Status = 2;
+        fill_auto_sense(scsi, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+        return;
+    }
+
+    ULONG done = 0;
+    LONG  err  = transfer_sync(devBase, unit, ioreq, is_write,
+                               lba << unit->block_shift,
+                               (UBYTE *)scsi->scsi_Data, (ULONG)bytes, &done);
+    scsi->scsi_Actual = done;
+    ioreq->io_Actual  = done;
+    if (err == 0) {
+        scsi->scsi_Status = 0;
+        ioreq->io_Error   = 0;
+    } else {
+        /* Only what the drive itself reported about the data is a MEDIUM
+         * ERROR (unrecovered read error / write error).  A timeout or a
+         * controller reset says nothing about the blocks, and a caller
+         * must not mark them bad for it: ABORTED COMMAND. */
+        scsi->scsi_Status = 2;
+        if (err == IOERR_BADADDRESS)
+            fill_auto_sense(scsi, NVME_SSK_MEDIUM_ERROR,
+                            is_write ? 0x0C : 0x11, 0x00);
+        else
+            fill_auto_sense(scsi, NVME_SSK_ABORTED_COMMAND, 0x00, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+    }
+}
+
+/* VERIFY (10/12/16) without BYTCHK: the medium is checked by the drive on
+ * every read, so a range check is all there is to do.  BYTCHK=1 would
+ * need a compare against the caller's data; refused. */
+static void scsi_verify(struct NVMeUnit *unit, struct IOStdReq *ioreq)
+{
+    struct SCSICmd *scsi = (struct SCSICmd *)ioreq->io_Data;
+    const UBYTE    *cdb  = (const UBYTE *)scsi->scsi_Command;
+    uint64 lba, nblk;
+
+    if (cdb[0] == 0x8F) {
+        lba  = ((uint64)cdb[2] << 56) | ((uint64)cdb[3] << 48) |
+               ((uint64)cdb[4] << 40) | ((uint64)cdb[5] << 32) |
+               ((uint64)cdb[6] << 24) | ((uint64)cdb[7] << 16) |
+               ((uint64)cdb[8] << 8)  |  (uint64)cdb[9];
+        nblk = ((ULONG)cdb[10] << 24) | ((ULONG)cdb[11] << 16) |
+               ((ULONG)cdb[12] << 8)  |  (ULONG)cdb[13];
+    } else {
+        lba  = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) |
+               ((ULONG)cdb[4] << 8)  |  (ULONG)cdb[5];
+        nblk = (cdb[0] == 0xAF)
+             ? (((ULONG)cdb[6] << 24) | ((ULONG)cdb[7] << 16) |
+                ((ULONG)cdb[8] << 8)  |  (ULONG)cdb[9])
+             : (((ULONG)cdb[7] << 8) | cdb[8]);
+    }
+
+    scsi->scsi_Actual = 0;
+    ioreq->io_Actual  = 0;
+    if (cdb[1] & 0x06) {                        /* BYTCHK */
+        scsi->scsi_Status = 2;
+        fill_auto_sense(scsi, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+    } else if (lba > unit->total_blocks || nblk > unit->total_blocks - lba) {
+        scsi->scsi_Status = 2;
+        fill_auto_sense(scsi, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
+        ioreq->io_Error = HFERR_BadStatus;
+    } else {
+        scsi->scsi_Status = 0;
+        ioreq->io_Error   = 0;
+    }
+}
+
 static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
                         struct IOStdReq *ioreq, BOOL is_write,
                         struct ExecIFace *IExec)
@@ -516,24 +725,9 @@ static void dispatch_rw(struct NVMeBase *devBase, struct NVMeUnit *unit,
     DPRINTF(IExec, "[nvme.device:dispatch] Chunking %s: %lu bytes into %lu-byte chunks\n",
             is_write ? "WRITE" : "READ", total_len, max_chunk);
 
-    for (ULONG done = 0; done < total_len; ) {
-        ULONG chunk = total_len - done;
-        if (chunk > max_chunk)
-            chunk = max_chunk;
-
-        LONG rc = submit_waiting(devBase, unit, ioreq, is_write,
-                                 offset + done, data + done, chunk, TRUE);
-        if (rc < 0) {
-            err = ioreq->io_Error;
-            break;
-        }
-        LONG slot = rc - 1;
-        NVMeIO_WaitUntil(devBase, unit, NVMeIO_SlotDone, (APTR)slot);
-        err = unit->inflight[slot].result;
-        if (err != 0)
-            break;
-        done += chunk;
-    }
+    ULONG done;
+    err = transfer_sync(devBase, unit, ioreq, is_write, offset, data,
+                        total_len, &done);
 
 reply:
     ioreq->io_Error  = (BYTE)err;
@@ -652,6 +846,11 @@ static void dispatch_ioreq(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
     case HD_SCSICMD:
         handle_scsi_cmd(devBase, unit, ioreq);
+        IExec->ReplyMsg((struct Message *)ioreq);
+        return;
+
+    case NSCMD_NVME_GETSTATS:
+        NVMe_HandleGetStats(devBase, unit, ioreq);
         IExec->ReplyMsg((struct Message *)ioreq);
         return;
 

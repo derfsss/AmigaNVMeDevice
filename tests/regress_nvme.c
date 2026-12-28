@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nvme_stats.h"
 
 #define DEVNAME  "nvme.device"
 #define LOW_OFF  (32u * 1024u * 1024u)
@@ -245,6 +246,155 @@ static void test_autosense(void)
     }
 }
 
+static UBYTE last_sense[18];   /* of the last scsi_xfer() */
+
+/* One READ or WRITE CDB through HD_SCSICMD.  Returns DoIO's result. */
+static LONG scsi_xfer(UBYTE opcode, uint64 lba, ULONG nblk, APTR data,
+                      ULONG data_len, UBYTE *status, ULONG *actual)
+{
+    UBYTE cdb[16];
+    UBYTE *sense = last_sense;
+    struct SCSICmd sc;
+    ULONG len;
+
+    memset(last_sense, 0, sizeof(last_sense));
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = opcode;
+    switch (opcode >> 5) {
+    case 0:
+        cdb[1] = (UBYTE)((lba >> 16) & 0x1F); cdb[2] = (UBYTE)(lba >> 8);
+        cdb[3] = (UBYTE)lba;                  cdb[4] = (UBYTE)nblk;
+        len = 6;
+        break;
+    case 1:
+        cdb[2] = (UBYTE)(lba >> 24); cdb[3] = (UBYTE)(lba >> 16);
+        cdb[4] = (UBYTE)(lba >> 8);  cdb[5] = (UBYTE)lba;
+        cdb[7] = (UBYTE)(nblk >> 8); cdb[8] = (UBYTE)nblk;
+        len = 10;
+        break;
+    case 5:
+        cdb[2] = (UBYTE)(lba >> 24);  cdb[3] = (UBYTE)(lba >> 16);
+        cdb[4] = (UBYTE)(lba >> 8);   cdb[5] = (UBYTE)lba;
+        cdb[6] = (UBYTE)(nblk >> 24); cdb[7] = (UBYTE)(nblk >> 16);
+        cdb[8] = (UBYTE)(nblk >> 8);  cdb[9] = (UBYTE)nblk;
+        len = 12;
+        break;
+    default:
+        for (int i = 0; i < 8; i++)
+            cdb[2 + i] = (UBYTE)(lba >> (56 - 8 * i));
+        cdb[10] = (UBYTE)(nblk >> 24); cdb[11] = (UBYTE)(nblk >> 16);
+        cdb[12] = (UBYTE)(nblk >> 8);  cdb[13] = (UBYTE)nblk;
+        len = 16;
+        break;
+    }
+
+    BOOL is_read = (opcode & 0x1F) == 0x08;
+    memset(&sc, 0, sizeof(sc));
+    sc.scsi_Data        = (UWORD *)data;
+    sc.scsi_Length      = data_len;
+    sc.scsi_Command     = cdb;
+    sc.scsi_CmdLength   = (UWORD)len;
+    sc.scsi_Flags       = (is_read ? SCSIF_READ : SCSIF_WRITE) | SCSIF_AUTOSENSE;
+    sc.scsi_SenseData   = sense;
+    sc.scsi_SenseLength = sizeof(last_sense);
+    LONG rc = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    if (status) *status = sc.scsi_Status;
+    if (actual) *actual = sc.scsi_Actual;
+    return rc;
+}
+
+static void fill_pattern(UBYTE *p, ULONG len, ULONG seed)
+{
+    for (ULONG i = 0; i < len; i++)
+        p[i] = (UBYTE)((i * 31u + (i >> 9) * 7u + seed) & 0xFF);
+}
+
+/* READ and WRITE through HD_SCSICMD, each checked against the trackdisk
+ * commands: up to v1.71 these opcodes were ILLEGAL REQUEST. */
+static void test_scsi_rw(ULONG bs, uint64 total)
+{
+    static const UBYTE rd[4] = { 0x08, 0x28, 0xA8, 0x88 };
+    static const UBYTE wr[4] = { 0x0A, 0x2A, 0xAA, 0x8A };
+    static const char *nm[4] = { "6", "10", "12", "16" };
+    ULONG  small = 16 * bs;                 /* fits the 6-byte CDB */
+    ULONG  lba0  = LOW_OFF / bs;
+    UBYTE *a = IExec->AllocVecTags(BIG_LEN * 4 + 8, AVT_Type, MEMF_SHARED,
+                                   AVT_Alignment, 4096, TAG_DONE);
+    UBYTE *b = IExec->AllocVecTags(BIG_LEN * 4 + 8, AVT_Type, MEMF_SHARED,
+                                   AVT_Alignment, 4096, TAG_DONE);
+    UBYTE st = 0;
+    ULONG act = 0;
+
+    if (!a || !b) { report(FALSE, "SCSI READ/WRITE: no memory"); goto out; }
+
+    for (int v = 0; v < 4; v++) {
+        /* SCSI write, trackdisk read */
+        fill_pattern(a, small, 0x10 + v);
+        memset(b, 0, small);
+        LONG w = scsi_xfer(wr[v], lba0, 16, a, small, &st, &act);
+        LONG r = rw(CMD_READ, b, small, LOW_OFF);
+        report(w == 0 && st == 0 && act == small && r == 0 &&
+               memcmp(a, b, small) == 0,
+               "SCSI WRITE(%s) then CMD_READ (rc %ld/%ld, status %u, actual %lu)",
+               nm[v], w, r, st, act);
+
+        /* trackdisk write, SCSI read */
+        fill_pattern(a, small, 0x80 + v);
+        memset(b, 0, small);
+        w = rw(CMD_WRITE, a, small, LOW_OFF);
+        r = scsi_xfer(rd[v], lba0, 16, b, small, &st, &act);
+        report(w == 0 && r == 0 && st == 0 && act == small &&
+               memcmp(a, b, small) == 0,
+               "CMD_WRITE then SCSI READ(%s) (rc %ld/%ld, status %u, actual %lu)",
+               nm[v], w, r, st, act);
+    }
+
+    /* 1 MiB, more than one NVMe command, from a buffer that is not even
+     * 2-byte aligned. */
+    ULONG big = BIG_LEN * 4;
+    fill_pattern(a + 1, big, 0x55);
+    memset(b, 0, big + 8);
+    LONG w = scsi_xfer(0x2A, lba0, big / bs, a + 1, big, &st, &act);
+    LONG r = scsi_xfer(0x28, lba0, big / bs, b + 3, big, &st, &act);
+    report(w == 0 && r == 0 && act == big && memcmp(a + 1, b + 3, big) == 0 &&
+           b[2] == 0 && b[3 + big] == 0,
+           "SCSI WRITE(10)/READ(10) of 1 MiB, odd buffers (rc %ld/%ld, actual %lu)",
+           w, r, act);
+
+    /* Above 4 GiB only the 16-byte CDB reaches on 512-byte blocks... the
+     * LBA still fits 32 bits here, so check both. */
+    if (total > 0x100000000ULL + LOW_OFF + small) {
+        uint64 off  = 0x100000000ULL + LOW_OFF;
+        uint64 hlba = off / bs;
+        fill_pattern(a, small, 0xC3);
+        memset(b, 0, small);
+        w = scsi_xfer(0x8A, hlba, 16, a, small, &st, &act);
+        r = rw(NSCMD_TD_READ64, b, small, off);
+        LONG r2 = scsi_xfer(0x28, hlba, 16, b + small, small, &st, &act);
+        report(w == 0 && r == 0 && r2 == 0 && memcmp(a, b, small) == 0 &&
+               memcmp(a, b + small, small) == 0,
+               "SCSI WRITE(16) above 4 GiB, read by TD_READ64 and READ(10)");
+    }
+
+    /* What must be refused, and without moving any data. */
+    memset(b, 0xCC, small);
+    r = scsi_xfer(0x88, total / bs - 1, 2, b, small, &st, &act);
+    report(r != 0 && st == 2 && all_bytes(b, small, 0xCC),
+           "SCSI READ(16) past the end is refused (rc %ld, status %u)", r, st);
+    r = scsi_xfer(0x28, lba0, 16, b, small - bs, &st, &act);
+    report(r != 0 && st == 2 && all_bytes(b, small, 0xCC),
+           "SCSI READ(10) into too small a buffer is refused (rc %ld, status %u)",
+           r, st);
+    r = scsi_xfer(0x2A, lba0, 0, NULL, 0, &st, &act);
+    report(r == 0 && st == 0 && act == 0,
+           "SCSI WRITE(10) of 0 blocks is a no-op (rc %ld, status %u)", r, st);
+
+out:
+    if (a) IExec->FreeVec(a);
+    if (b) IExec->FreeVec(b);
+}
+
 static void test_fault(ULONG kind, UBYTE *buf, ULONG bs)
 {
     memset(buf, 0x3C, bs);
@@ -272,6 +422,120 @@ static void test_fault(ULONG kind, UBYTE *buf, ULONG bs)
     LONG e2 = rw(CMD_UPDATE, NULL, 0, 0);
     LONG e3 = rw(CMD_READ, buf, bs, LOW_OFF);
     report(!e1 && !e2 && !e3 && all_bytes(buf, bs, 0x3D), "Write, flush, read after the recovery");
+}
+
+/* The same fault with a SCSI transfer in flight: it must come back as a
+ * CHECK CONDITION that does not blame the medium, and SCSI transfers must
+ * work again afterwards. */
+static void test_fault_scsi(ULONG kind, UBYTE *buf, ULONG bs)
+{
+    UBYTE st = 0;
+    ULONG act = 0;
+
+    memset(buf, 0x4E, bs);
+    LONG w = scsi_xfer(0x2A, LOW_OFF / bs, 1, buf, bs, &st, &act);
+    LONG f = rw(NSCMD_NVME_TESTFAULT, NULL, 0, kind);
+    if (f != 0) {
+        report(FALSE, "Fault command refused (io_Error=%ld)", f);
+        return;
+    }
+    LONG hit = scsi_xfer(0x28, LOW_OFF / bs, 1, buf, bs, &st, &act);
+    report(hit != 0 && st == 2 && last_sense[0] == 0x70 &&
+           (last_sense[2] & 0x0F) == 0x0B,
+           "Interrupted SCSI READ(10): CHECK CONDITION, ABORTED COMMAND "
+           "(rc %ld, status %u, sense key %u)", hit, st, last_sense[2] & 0x0F);
+
+    BOOL ok = w == 0;
+    for (int i = 0; i < 20; i++) {
+        memset(buf, 0, bs);
+        if (scsi_xfer(0x28, LOW_OFF / bs, 1, buf, bs, &st, &act) != 0 ||
+            !all_bytes(buf, bs, 0x4E)) ok = FALSE;
+    }
+    report(ok, "20 SCSI reads after the recovery return the right data");
+}
+
+/* The small SCSI commands a SCSI-direct caller sends around its transfers,
+ * and TD_REMOVE, which used to be held for ever. */
+static void test_scsi_misc(ULONG bs, uint64 total)
+{
+    UBYTE sense[18], st = 0xFF;
+    UBYTE data[32];
+    struct SCSICmd sc;
+    LONG rc;
+
+    /* REQUEST SENSE */
+    UBYTE rs[6] = { 0x03, 0, 0, 0, 18, 0 };
+    memset(&sc, 0, sizeof(sc));
+    memset(data, 0xCC, sizeof(data));
+    sc.scsi_Data = (UWORD *)data;  sc.scsi_Length = 18;
+    sc.scsi_Command = rs;          sc.scsi_CmdLength = 6;
+    sc.scsi_Flags = SCSIF_READ | SCSIF_AUTOSENSE;
+    sc.scsi_SenseData = sense;     sc.scsi_SenseLength = sizeof(sense);
+    rc = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    report(rc == 0 && sc.scsi_Status == 0 && sc.scsi_Actual == 18 &&
+           data[0] == 0x70 && (data[2] & 0x0F) == 0 && data[18] == 0xCC,
+           "SCSI REQUEST SENSE returns NO SENSE (rc %ld, actual %lu)",
+           rc, sc.scsi_Actual);
+
+    /* START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL */
+    UBYTE ss[6] = { 0x1B, 0, 0, 0, 1, 0 };
+    UBYTE pa[6] = { 0x1E, 0, 0, 0, 1, 0 };
+    memset(&sc, 0, sizeof(sc));
+    sc.scsi_Command = ss; sc.scsi_CmdLength = 6;
+    LONG r1 = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    UBYTE s1 = sc.scsi_Status;
+    memset(&sc, 0, sizeof(sc));
+    sc.scsi_Command = pa; sc.scsi_CmdLength = 6;
+    LONG r2 = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    report(r1 == 0 && r2 == 0 && s1 == 0 && sc.scsi_Status == 0,
+           "SCSI START STOP UNIT and PREVENT ALLOW MEDIUM REMOVAL succeed");
+
+    /* VERIFY(10): inside, past the end, and with BYTCHK */
+    uint64 last = total / bs - 1;
+    UBYTE vf[10] = { 0x2F, 0, 0, 0, 0, 16, 0, 0, 8, 0 };
+    memset(&sc, 0, sizeof(sc));
+    sc.scsi_Command = vf; sc.scsi_CmdLength = 10;
+    r1 = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    s1 = sc.scsi_Status;
+    UBYTE v16[16] = { 0x8F, 0 };
+    for (int i = 0; i < 8; i++) v16[2 + i] = (UBYTE)(last >> (56 - 8 * i));
+    v16[13] = 2;
+    memset(&sc, 0, sizeof(sc));
+    sc.scsi_Command = v16; sc.scsi_CmdLength = 16;
+    r2 = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    UBYTE s2 = sc.scsi_Status;
+    vf[1] = 0x02;
+    memset(&sc, 0, sizeof(sc));
+    sc.scsi_Command = vf; sc.scsi_CmdLength = 10;
+    LONG r3 = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    report(r1 == 0 && s1 == 0 && r2 != 0 && s2 == 2 && r3 != 0 && sc.scsi_Status == 2,
+           "SCSI VERIFY: in range good, past the end and BYTCHK refused "
+           "(rc %ld/%ld/%ld)", r1, r2, r3);
+
+    /* A READ(10) opcode with only 6 CDB bytes must not be parsed. */
+    UBYTE shortcdb[10] = { 0x28, 0, 0, 0, 0, 16, 0, 0, 1, 0 };
+    memset(&sc, 0, sizeof(sc));
+    memset(data, 0xCC, sizeof(data));
+    sc.scsi_Data = (UWORD *)data; sc.scsi_Length = sizeof(data);
+    sc.scsi_Command = shortcdb;   sc.scsi_CmdLength = 6;
+    sc.scsi_Flags = SCSIF_READ;
+    rc = rw(HD_SCSICMD, &sc, sizeof(sc), 0);
+    st = sc.scsi_Status;
+    report(rc != 0 && st == 2 && all_bytes(data, sizeof(data), 0xCC),
+           "SCSI READ(10) with a 6-byte CDB is refused (rc %ld, status %u)", rc, st);
+
+    /* TD_REMOVE with DoIO: returns instead of blocking for ever. */
+    static struct Interrupt handler;
+    rc = rw(TD_REMOVE, &handler, sizeof(handler), 0);
+    report(rc == 0, "TD_REMOVE completes at once (rc %ld)", rc);
+
+    /* The statistics command now goes through the unit task. */
+    static struct NVMeStats stats;
+    memset(&stats, 0, sizeof(stats));
+    rc = rw(NSCMD_NVME_GETSTATS, &stats, sizeof(stats), 0);
+    report(rc == 0 && stats.ns_size != 0 && stats.ns_lba_size == bs,
+           "NSCMD_NVME_GETSTATS through the unit task (rc %ld, block size %lu)",
+           rc, (ULONG)stats.ns_lba_size);
 }
 
 #define BURST_N    24
@@ -425,6 +689,47 @@ static void test_admin(ULONG unit)
     IExec->FreeVec(mem);
 }
 
+/* Open, the way callers other than OpenDevice use it. */
+static void test_open(ULONG unit)
+{
+    /* A request too short for the commands we take must be refused
+     * (exec OpenDevice autodoc).  The memory is full size: only the
+     * length field says otherwise. */
+    struct IOStdReq *r = IExec->AllocSysObjectTags(ASOT_IOREQUEST,
+        ASOIOR_Size, sizeof(struct IOStdReq), ASOIOR_ReplyPort, port, TAG_DONE);
+    if (!r) { report(FALSE, "Open: no request"); return; }
+    r->io_Message.mn_Length = sizeof(struct IORequest);
+    BYTE err = IExec->OpenDevice(DEVNAME, unit, (struct IORequest *)r, 0);
+    report(err == IOERR_BADLENGTH, "Open refuses a short request (error %d)", (int)err);
+    if (err == 0)
+        IExec->CloseDevice((struct IORequest *)r);
+    r->io_Message.mn_Length = sizeof(struct IOStdReq);
+
+    /* diskcache.library 3.30 calls the device's Open vector itself, with a
+     * second request, and gives the device up unless the result is 0. */
+    struct Library *base = (struct Library *)master->io_Device;
+    struct ExtendedLibrary *ext =
+        (struct ExtendedLibrary *)((ULONG)base + base->lib_PosSize);
+    struct DeviceManagerInterface *idev = ext->IDevice;
+    if (!idev) {
+        report(FALSE, "Open: device has no IDevice interface");
+    } else {
+        UWORD before = base->lib_OpenCnt;
+        LONG (*open_fn)(struct DeviceManagerInterface *, struct IORequest *,
+                        ULONG, ULONG) = (APTR)idev->Open;
+        r->io_Device = master->io_Device;
+        LONG rc = open_fn(idev, (struct IORequest *)r, unit, 0);
+        report(rc == 0 && r->io_Error == 0 && r->io_Unit == master->io_Unit &&
+               base->lib_OpenCnt == (UWORD)(before + 1),
+               "Open vector returns 0 on success (returned %ld)", rc);
+        if (r->io_Error == 0) {
+            idev->Close((struct IORequest *)r);
+            report(base->lib_OpenCnt == before, "Close after a direct Open");
+        }
+    }
+    IExec->FreeSysObject(ASOT_IOREQUEST, r);
+}
+
 int main(int argc, char *argv[])
 {
     ULONG unit = argc > 1 ? (ULONG)strtol(argv[1], NULL, 10) : 0;
@@ -453,8 +758,10 @@ int main(int argc, char *argv[])
 
     if (strcmp(mode, "reset") == 0) {
         test_fault(NVME_FAULT_DISABLE, buf, bs);
+        test_fault_scsi(NVME_FAULT_DISABLE, buf, bs);
     } else if (strcmp(mode, "lost") == 0) {
         test_fault(NVME_FAULT_LOSE, buf, bs);
+        test_fault_scsi(NVME_FAULT_LOSE, buf, bs);
     } else if (strcmp(mode, "burst") == 0) {
         test_burst(unit);
     } else if (strcmp(mode, "dead") == 0) {
@@ -467,7 +774,10 @@ int main(int argc, char *argv[])
         test_cross(total);
         test_misaligned();
         test_autosense();
-        test_changeint();      /* last: v1.70 corrupts the reply port here */
+        test_scsi_rw(bs, total);
+        test_scsi_misc(bs, total);
+        test_open(unit);
+        test_changeint();     /* last: v1.70 corrupts the reply port here */
     }
 
 out:

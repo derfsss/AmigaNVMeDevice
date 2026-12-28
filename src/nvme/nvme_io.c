@@ -513,7 +513,10 @@ LONG NVMeIO_Flush(struct NVMeBase *devBase, struct NVMeUnit *unit,
 
     LONG slot = find_free_slot(unit);
     if (slot < 0) {
+        /* The callers wait for an empty pipeline first.  Should that ever
+         * change, the request must not come back as a flush that worked. */
         DPRINTF(IExec, "[nvme.device:io] Flush: no free slot\n");
+        ioreq->io_Error = IOERR_UNITBUSY;
         return -1;
     }
 

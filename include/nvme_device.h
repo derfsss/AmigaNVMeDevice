@@ -209,6 +209,8 @@ struct NVMeController {
     struct PCIResourceRange *bar0;          /* NVMe register region */
     ULONG                    iobase;        /* CPU-mapped MMIO base */
     BOOL                     pci_locked;    /* Lock(PCI_LOCK_EXCLUSIVE) held */
+    UWORD                    pci_cmd_orig;  /* PCI_COMMAND as found, for a rejected candidate */
+    BOOL                     pci_cmd_changed;
 
     /* Admin-command serialisation. */
     struct SignalSemaphore   io_lock;
@@ -331,7 +333,7 @@ struct NVMeBase {
 /* ------------------------------------------------------------------ */
 
 struct Library      *_manager_Init(struct Library *library, BPTR seglist, struct Interface *exec);
-struct NVMeBase     *_manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,
+LONG                 _manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,
                                    ULONG unitNum, ULONG flags);
 BPTR                 _manager_Expunge(struct DeviceManagerInterface *Self);
 BPTR                 _manager_Close(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq);

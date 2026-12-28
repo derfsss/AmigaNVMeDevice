@@ -151,7 +151,7 @@ Obtain, Release, NULL, NULL, Open, Close, Expunge, NULL, BeginIO, AbortIO, (APTR
 - `TD_GETNUMTRACKS` — computed from total_blocks
 - `TD_ADDCHANGEINT` — hold request (NVMe has no media change)
 - `TD_REMCHANGEINT` — reply held ADDCHANGEINT, then self
-- `TD_REMOVE` — hold request
+- `TD_REMOVE` — completes at once (v1.72; it was held before)
 
 ### Queued commands (unit task)
 - `CMD_READ`, `CMD_WRITE`, `CMD_UPDATE` (NVMe Flush)
@@ -164,13 +164,17 @@ Obtain, Release, NULL, NULL, Open, Close, Expunge, NULL, BeginIO, AbortIO, (APTR
 - `NSCMD_TD_GETGEOMETRY64` — fills `DriveGeometry64` (from `<libraries/mounter.h>`)
 - `HD_SCSICMD` — synthesizes SCSI responses:
   - INQUIRY (standard + VPD 0x00 / 0x80 / 0x83)
-  - TEST UNIT READY, READ CAPACITY 10
+  - TEST UNIT READY, READ CAPACITY 10, REQUEST SENSE
+  - READ / WRITE (6/10/12/16) and VERIFY (10/12/16) (v1.72)
+  - START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL: accepted, nothing to do
   - LOG SENSE (CDB 0x4D) pages 0x00 / 0x2F — `src/scsi_cmds/scsi_log_sense.c`
   - ATA PASS-THROUGH 16 / 12 (CDB 0x85 / 0xA1), ATA command 0xB0 SMART,
     sub-commands 0xD0 READ DATA / 0xD1 READ THRESHOLDS — synthesised live
     from `ctrl->smart_cache` (`src/scsi_cmds/scsi_ata_passthrough.c`).
     Attributes 9 / 12 / 192 / 194 / 196 / 231 / 233 are populated.  This
     satisfies AmigaDiskBench's SMART tab unmodified.
+- `NSCMD_NVME_GETSTATS` (v1.72: moved here from BeginIO, because a stale
+  SMART cache makes it issue an admin command)
 
 ---
 

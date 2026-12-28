@@ -50,6 +50,12 @@ static void drop_candidate(struct NVMeBase *devBase, struct NVMeController *ctrl
         NVME_LEAK_DEC(nvme_leak_resource);
         ctrl->bar0 = NULL;
     }
+    /* A device we are not going to drive is left as it was found, not
+     * decoding memory and mastering the bus on our say-so. */
+    if (ctrl->pci_cmd_changed) {
+        dev->WriteConfigWord(PCI_COMMAND, ctrl->pci_cmd_orig);
+        ctrl->pci_cmd_changed = FALSE;
+    }
     if (ctrl->pci_locked) {
         dev->Unlock();
         ctrl->pci_locked = FALSE;
@@ -97,6 +103,7 @@ BOOL DiscoverNVMe(struct NVMeBase *devBase)
 
         ctrl->pciDevice  = dev;
         ctrl->pci_locked = FALSE;
+        ctrl->pci_cmd_changed = FALSE;
         ctrl->bar0       = NULL;
 
         UWORD vid = dev->ReadConfigWord(PCI_VENDOR_ID);
@@ -136,6 +143,8 @@ BOOL DiscoverNVMe(struct NVMeBase *devBase)
          * bit is cleared in _manager_Open() once a unit task is up
          * (per-controller, see intx_enabled). */
         UWORD cmd = dev->ReadConfigWord(PCI_COMMAND);
+        ctrl->pci_cmd_orig    = cmd;
+        ctrl->pci_cmd_changed = TRUE;
         cmd |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
         cmd |= PCI_COMMAND_INT_DISABLE;
         dev->WriteConfigWord(PCI_COMMAND, cmd);

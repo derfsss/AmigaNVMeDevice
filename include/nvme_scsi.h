@@ -70,5 +70,6 @@ void NVMe_SCSI_FillSense(struct SCSICmd *scsiCmd, UBYTE sense_key,
 #define NVME_SSK_NO_SENSE         0x00
 #define NVME_SSK_MEDIUM_ERROR     0x03
 #define NVME_SSK_ILLEGAL_REQUEST  0x05
+#define NVME_SSK_ABORTED_COMMAND  0x0B
 
 #endif /* NVME_SCSI_H */

@@ -2,7 +2,7 @@
 
 A native AmigaOS 4.1 Final Edition block-device driver for NVMe SSDs on PCIe — partition, format, mount, and boot from NVMe namespaces.
 
-**Status:** Beta (v1.71) — validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
+**Status:** Beta (v1.72) — validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
 
 > ⚠️ **Beta — actively under development.** Expect bugs and rough
 > edges; do not rely on it for anything important. Use at your own
@@ -60,8 +60,9 @@ a PCIe M.2 adapter card).
   (Deallocate), the first native NVMe TRIM for AmigaOS 4.1
 - **64-bit addressing** — `TD_READ64`/`TD_WRITE64` and the complete NSD
   64-bit command set; namespaces beyond 4 GiB fully usable
-- **HD_SCSICMD synthesis** — INQUIRY (with the drive's real model,
-  serial, and firmware from Identify), READ CAPACITY(10/16),
+- **HD_SCSICMD synthesis** — READ and WRITE (6/10/12/16) for
+  SCSI-direct callers, VERIFY, REQUEST SENSE, INQUIRY (with the drive's
+  real model, serial, and firmware from Identify), READ CAPACITY(10/16),
   SYNCHRONIZE CACHE(10), MODE SENSE/SELECT page 0x08 (write-cache
   toggle via NVMe Set Features), LOG SENSE, and ATA PASS-THROUGH SMART
 - **Live SMART telemetry** — NVMe health log translated to ATA SMART
@@ -291,6 +292,13 @@ model:
 
 Recent milestones:
 
+- **1.72** — 68k programs that call the device vectors directly no
+  longer crash (the 68k jump table was not made of trap stubs); `Open`
+  returns the error code, so DiskCache now caches nvme.device units;
+  READ/WRITE/VERIFY and REQUEST SENSE through `HD_SCSICMD`;
+  `TD_REMOVE` completes at once; the statistics command no longer runs
+  in the caller's context; version string in AmigaOS date format; new
+  `m68k_nvme` test
 - **1.71** — formatting above 4 GiB no longer overwrites data 4 GiB lower;
   hung commands are aborted and the controller reset and recovered; any
   number of `TD_ADDCHANGEINT` clients; unit tasks stay running; 68k jump
