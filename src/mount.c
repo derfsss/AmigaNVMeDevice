@@ -62,6 +62,11 @@ static struct Task      *mount_waiter;      /* changed under Forbid */
 static ULONG             mount_sigmask;
 static volatile ULONG    mount_pending;
 
+/* DOS device names for partitions that bring no name of their own (MBR,
+ * GPT): "NVME0:" and so on.  Without the hint the mounter calls them
+ * "USB0:".  An RDB partition keeps the name in its partition block. */
+static const char mount_prefix[] = "NVME";
+
 static ULONG mount_done(struct Hook *hook, APTR object, APTR message)
 {
     struct ExecIFace *IExec =
@@ -176,6 +181,7 @@ APTR NVMe_MountInit(APTR dummy, BPTR seglist, struct ExecBase *sysbase)
 
         unit->announced = IMounter->AnnounceDeviceTags(DEVNAME, unit->unit_num,
             MNTA_AnnounceCompletedHook, (ULONG)hook,
+            MNTA_DosNamePrefixHint,     (ULONG)mount_prefix,
             TAG_END) ? TRUE : FALSE;
 
         if (!unit->announced) {

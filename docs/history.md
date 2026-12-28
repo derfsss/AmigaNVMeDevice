@@ -68,9 +68,24 @@ usbsys (-48), the boot menu (-50) and strap (-60).
   same blocks; seen once, with the first form of this code.  A unit that
   has been opened by then is therefore not announced.  Units beyond the
   count in the line are.
-- Not tried: booting from an NVMe partition mounted this way; a machine
-  without diskboot.kmod or without a VirtIO SCSI controller; two
-  namespaces; a controller that does not answer (the 10 s time-out).
+- Booting from it works: with the system copied to the NVMe partition
+  and its boot priority above the system disk's, `SYS:` was the NVMe
+  volume, with no `diskboot.config` line.
+- A blank disk: the mounter opens the unit, finds nothing and calls the
+  hook; the boot is no slower and nothing is mounted.
+- A disk with an MBR and an unformatted FAT32 partition: the mounter
+  makes a DOS device for it ("Not a DOS disk").  It was called `USB0:`;
+  the announce now carries `MNTA_DosNamePrefixHint` "NVME", which gives
+  `NVME0:`.  RDB partitions keep their own names.
+- What changes for an installation that has no `diskboot.config` line:
+  the unit is opened during boot (interrupt server added, INTx enabled),
+  where before nothing opened it until a program did; and a partition
+  that a MountList or a Mount command also mounts is now mounted twice.
+  Neither was tried.  The X1000 boot hang (Session 15) is the case to
+  watch for the first.
+- Not tried: a machine without diskboot.kmod or without a VirtIO SCSI
+  controller; two namespaces; GPT; a controller that does not answer (the
+  10 s time-out never ran).
 
 **New: transfers through `HD_SCSICMD`**
 
@@ -122,7 +137,9 @@ mounted by the mounter, `m68kdev` 14/14, 71 files copied and identical
 after a reboot; debug driver with the line, mounted once, `m68k_nvme`
 10/10, `regress_nvme` 35/35, `stress_nvme` 22/22, `test_nvme` 26/26,
 `reset`, `lost` and `dead`.  `burst` and `admin` were not repeated (no
-second namespace on this machine).
+second namespace on this machine).  The build with the name hint: MBR
+disk `NVME0:`; release driver, RDB disk, `NV0:` mounted once, `m68kdev`
+14/14.
 
 `m68k_nvme` on v1.71: the three exec calls pass, `jsr -30(a6)` crashes.
 `burst` and `admin` had not run on a Sam460ex before; they need a second

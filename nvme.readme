@@ -148,6 +148,8 @@ Boot-drive install (Kickstart module):
          copy DEVS:nvme.device Kickstart:nvme.device
   3. Optional since v1.72 (the driver hands its units to
      mounter.library during boot; tested on QEMU Sam460ex only).
+     If a MountList entry already mounts an NVMe partition, remove
+     it, or the partition is mounted twice.
      For a Kickstart without mounter.library, or to keep the earlier
      behaviour, append this line to Kickstart:diskboot.config:
          nvme.device 1 1

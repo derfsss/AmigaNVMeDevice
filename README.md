@@ -135,9 +135,12 @@ Notes:
 
 3. Optional since v1.72: the driver hands every unit that
    `diskboot.kmod` has not taken to mounter.library during boot, which
-   mounts its partitions (tested on QEMU Sam460ex, Kickstart 54.57,
-   mounter.library 53.20; booting *from* an NVMe partition this way has
-   not been tried).  On a Kickstart without mounter.library, or to keep
+   mounts its partitions and can boot from one (tested on QEMU
+   Sam460ex only, Kickstart 54.57, mounter.library 53.20).  Partitions
+   without a name of their own (MBR) become `NVME0:`, `NVME1:`.  If a
+   MountList or a `Mount` command already mounts an NVMe partition,
+   remove that entry, or the partition is mounted twice.  On a
+   Kickstart without mounter.library, or to keep
    the earlier behaviour, add an entry to `Kickstart/diskboot.config`
    so `diskboot.kmod` scans the device for bootable partitions:
 
