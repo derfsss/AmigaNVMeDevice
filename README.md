@@ -2,7 +2,7 @@
 
 A native AmigaOS 4.1 Final Edition block-device driver for NVMe SSDs on PCIe — partition, format, mount, and boot from NVMe namespaces.
 
-**Status:** Beta (v1.72) — v1.72 tested under QEMU: SAM460ex (including boot-from-NVMe as a Kickstart module), Pegasos2 and AmigaOne (raw I/O); v1.71 validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
+**Status:** Beta (v1.72) — v1.72 tested under QEMU: SAM460ex and Pegasos2 (including boot-from-NVMe as a Kickstart module), AmigaOne (I/O and filesystem; booting from NVMe stalls there, also with v1.71, cause open); v1.71 validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
 
 > ⚠️ **Beta — actively under development.** Expect bugs and rough
 > edges; do not rely on it for anything important. Use at your own
@@ -139,7 +139,11 @@ Notes:
    Sam460ex only, Kickstart 54.57, mounter.library 53.20).  Partitions
    without a name of their own (MBR) become `NVME0:`, `NVME1:`.  If a
    MountList or a `Mount` command already mounts an NVMe partition,
-   remove that entry, or the partition is mounted twice.  On a
+   **remove that entry**: otherwise the partition gets two DOS devices
+   with two filesystems on the same blocks, which can damage data.  To
+   switch the automatic mounting off, install `nvme.device.noautomount`
+   from the archive under the name `nvme.device`; it is the same driver
+   without the announce.  On a
    Kickstart without mounter.library, or to keep
    the earlier behaviour, add an entry to `Kickstart/diskboot.config`
    so `diskboot.kmod` scans the device for bootable partitions:

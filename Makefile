@@ -63,6 +63,9 @@ BUILD_DIR  = build
 REL_DIR    = $(BUILD_DIR)/release
 DBG_DIR    = $(BUILD_DIR)/debug
 REL_TARGET = $(BUILD_DIR)/nvme.device
+# The same driver without the mounter.library announce (src/mount.c).
+NOAUTO_TARGET = $(BUILD_DIR)/nvme.device.noautomount
+NOAUTO_MOUNT_OBJ = $(REL_DIR)/mount.noauto.o
 DBG_TARGET = $(BUILD_DIR)/nvme.device.debug
 REL_TEST   = $(BUILD_DIR)/test_nvme
 DBG_TEST   = $(BUILD_DIR)/test_nvme.debug
@@ -101,13 +104,21 @@ DBG_OBJ = $(patsubst src/%.c, $(DBG_DIR)/%.o, $(SRC))
 # Default target builds both flavours so you always get a matched pair.
 all: release debug
 
-release: $(REL_TARGET) $(REL_TEST) $(REL_STATS) $(REL_STRESS) $(REL_PERSIST) $(REL_REGRESS) $(REL_M68K)
+release: $(REL_TARGET) $(NOAUTO_TARGET) $(REL_TEST) $(REL_STATS) $(REL_STRESS) $(REL_PERSIST) $(REL_REGRESS) $(REL_M68K)
 
 debug: $(DBG_TARGET) $(DBG_TEST) $(DBG_STATS)
 
 # Release link --------------------------------------------------------------
 $(REL_TARGET): $(REL_OBJ)
 	$(CC) $^ -o $@ $(LDFLAGS)
+
+# Same objects in the same order, only mount.o swapped.
+$(NOAUTO_MOUNT_OBJ): src/mount.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON_CFLAGS) -DNVME_NO_AUTOMOUNT -c $< -o $@
+
+$(NOAUTO_TARGET): $(REL_OBJ) $(NOAUTO_MOUNT_OBJ)
+	$(CC) $(patsubst $(REL_DIR)/mount.o,$(NOAUTO_MOUNT_OBJ),$(REL_OBJ)) -o $@ $(LDFLAGS)
 
 $(REL_TEST): tests/test_nvme.c $(REL_TARGET)
 	@mkdir -p $(BUILD_DIR)
@@ -195,6 +206,7 @@ dist: release debug nvme.readme diskboot.config.sample
 	cp -f $(REL_TARGET)             $(DIST_STAGE)/content/nvme.device
 	cp -f $(REL_STATS)              $(DIST_STAGE)/content/nvme_stats
 	cp -f $(DBG_TARGET)             $(DIST_STAGE)/nvme.device.debug
+	cp -f $(NOAUTO_TARGET)          $(DIST_STAGE)/nvme.device.noautomount
 	cp -f $(REL_TEST)               $(DIST_STAGE)/test_nvme
 	cp -f installer/install.py             $(DIST_STAGE)/install.py
 	cp -f installer/install.py.info        $(DIST_STAGE)/install.py.info

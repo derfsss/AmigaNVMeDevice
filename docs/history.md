@@ -94,10 +94,29 @@ usbsys (-48), the boot menu (-50) and strap (-60).
 - As Kickstart module, the final release build boots the system from the
   NVMe partition both without and with the `diskboot.config` line (QEMU
   Sam460ex).
-- Not tried: a machine without diskboot.kmod; two namespaces; GPT; a
-  controller that does not answer (the 10 s time-out never ran).  The
-  Pegasos2 run below had no VirtIO SCSI controller, but was not a boot
-  from a Kickstart module.
+- *Switching it off.*  `make` also builds `nvme.device.noautomount`
+  (same objects, `mount.c` compiled with `NVME_NO_AUTOMOUNT`), shipped
+  in the archive: it never announces.  Tried as Kickstart module on QEMU
+  Pegasos2: nothing mounted at boot, `Mount NVX: FROM <mountlist>`
+  mounts the volume once.
+- *A MountList entry for a partition the mounter has mounted* (QEMU
+  Pegasos2, normal driver): `Mount` makes a second DOS device with a
+  second SmartFilesystem on the same blocks.  It showed "No disk
+  present" and the first device went on working; what a filesystem that
+  does not notice would do to the data was not tried.  README and readme
+  say to remove the entry or use the noautomount driver.
+- **Open: QEMU AmigaOne does not boot from an NVMe partition.**  With the
+  partition's boot priority above the system disk's, the boot stops at
+  the boot picture: SmartFilesystem opens the unit, reads nine blocks
+  (all complete), switches the motor off and nothing more is asked of
+  the driver; the CPU idles with no interrupt pending.  The same with
+  the `diskboot.config` line, and the same with the v1.71 driver
+  (76ae82e), so neither the mounter path nor v1.72 brought it.  With a
+  lower boot priority the machine boots from its system disk and the
+  NVMe volume (a full copy of the system) is mounted and readable.  The
+  same test passes on QEMU Sam460ex and Pegasos2.  Cause not found.
+- Not tried: a machine without diskboot.kmod; GPT; a controller that
+  does not answer (the 10 s time-out never ran).
 
 **New: transfers through `HD_SCSICMD`**
 
@@ -163,6 +182,21 @@ with a 1 GiB NVMe disk:
 
 The counts are lower than on the Sam460ex because the checks above 4 GiB
 are skipped on a 1 GiB disk.  No filesystem was put on these two disks.
+
+Then, on new clones (the binaries of the release differ from the ones
+run only in their build time):
+
+| Machine | Result |
+|---|---|
+| QEMU Pegasos2, Kickstart module, no VirtIO SCSI controller, no `diskboot.config` line, one controller with namespaces of 2 GiB and 1 GiB | debug: both units announced, SFS formatted, system copied (318 MB), **boots from the NVMe partition**; on unit 1 `m68k_nvme` 10/10, `regress_nvme` 30/30, `stress_nvme` 22/22, `test_nvme` 25/25; `burst`, `admin`, `reset`, `lost`, `dead`.  Release: boots from NVMe, `m68k_nvme` on both units, `stress_nvme`, `test_nvme`.  noautomount: see above |
+| QEMU AmigaOne, Kickstart module, release | SFS formatted, system copied (336 MB), `m68k_nvme` 10/10; boot from it: see the open point above |
+
+*Debug fault injection.*  `NVME_FAULT_BUSY` cleared CC.EN right after the
+doorbell.  On the Pegasos2 the command had sometimes completed by then:
+the line was up, a task lowered it, and the machine froze (the i8259 rule
+of `nvme_irq.h`), in `burst` with the system running from the NVMe
+volume.  It now clears CC.EN just before the doorbell.  Debug driver
+only; the release driver has no such code.
 
 `m68k_nvme` on v1.71: the three exec calls pass, `jsr -30(a6)` crashes.
 `burst` and `admin` had not run on a Sam460ex before; they need a second

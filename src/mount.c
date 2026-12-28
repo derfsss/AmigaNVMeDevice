@@ -56,6 +56,8 @@
 /* Set by Init once the device is complete, cleared by Expunge. */
 struct NVMeBase *nvme_mount_base = NULL;
 
+#ifndef NVME_NO_AUTOMOUNT
+
 /* Static: the mounter may call a hook long after the wait has ended. */
 static struct Hook       mount_hooks[NVME_MAX_GLOBAL_UNITS];
 static struct Task      *mount_waiter;      /* changed under Forbid */
@@ -207,6 +209,19 @@ static void announce_units(struct ExecIFace *IExec, struct NVMeBase *devBase,
     IExec->DropInterface((struct Interface *)IMounter);
     IExec->CloseLibrary(MounterBase);
 }
+
+#else  /* NVME_NO_AUTOMOUNT */
+
+/* The "noautomount" binary (make builds it next to the normal one):
+ * partitions are mounted only by a Kickstart/diskboot.config line or a
+ * MountList, as before v1.72. */
+static void announce_units(struct ExecIFace *IExec, struct NVMeBase *devBase,
+                           BOOL hold)
+{
+    (void)IExec; (void)devBase; (void)hold;
+}
+
+#endif /* NVME_NO_AUTOMOUNT */
 
 /* rt_Init of the "nvme.device mount" Resident (RTF_NATIVE, no AUTOINIT):
  * APTR RT_INIT(void *base, ULONG segList, struct Library *ExecBase). */

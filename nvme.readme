@@ -104,6 +104,8 @@ ARCHIVE CONTENTS
   content/nvme.device    Release build — installed by install.py.
   content/nvme_stats     CLI statistics monitor — installed by
                          install.py (see below for usage).
+  nvme.device.noautomount  Release build that does not hand its
+                         units to mounter.library (see Installation)
   nvme.device.debug      Debug build — identical behaviour, full
                          verbose serial-console trace.  Rename to
                          nvme.device to swap it in for debugging.
@@ -148,8 +150,12 @@ Boot-drive install (Kickstart module):
          copy DEVS:nvme.device Kickstart:nvme.device
   3. Optional since v1.72 (the driver hands its units to
      mounter.library during boot; tested on QEMU Sam460ex only).
-     If a MountList entry already mounts an NVMe partition, remove
-     it, or the partition is mounted twice.
+     IMPORTANT: if a MountList entry already mounts an NVMe
+     partition, remove it.  Otherwise the partition gets two DOS
+     devices with two filesystems on the same blocks, which can
+     damage data.  To switch the automatic mounting off, install
+     nvme.device.noautomount from this archive under the name
+     nvme.device.
      For a Kickstart without mounter.library, or to keep the earlier
      behaviour, append this line to Kickstart:diskboot.config:
          nvme.device 1 1

@@ -150,18 +150,22 @@ void NVMeIO_RingSQ(struct NVMeUnit *unit)
     struct NVMeController *ctrl = unit->ctrl;
     if (unit->io_sq_tail == unit->io_sq_rung || !queues_live(unit))
         return;
-    NVME_W32_DB(ctrl->pciDevice, ctrl->iobase,
-                NVME_SQ_TAIL_DB(unit->queue_id, ctrl->cap_dstrd),
-                unit->io_sq_tail);
-    unit->io_sq_rung = unit->io_sq_tail;
 #ifdef DEBUG
     if (unit->fault_disable) {
-        /* The commands just rung are in flight now: take the controller away. */
+        /* Take the controller away just before the doorbell: the commands
+         * count as in flight and never complete.  Not after it: a command
+         * that has completed by then has raised the interrupt line, and
+         * lowering it from a task silences the i8259 (nvme_irq.h); seen as
+         * a frozen QEMU Pegasos2. */
         unit->fault_disable = FALSE;
         nvme_w32(ctrl->iobase + NVME_REG_CC,
                  nvme_r32(ctrl->iobase + NVME_REG_CC) & ~NVME_CC_EN);
     }
 #endif
+    NVME_W32_DB(ctrl->pciDevice, ctrl->iobase,
+                NVME_SQ_TAIL_DB(unit->queue_id, ctrl->cap_dstrd),
+                unit->io_sq_tail);
+    unit->io_sq_rung = unit->io_sq_tail;
 }
 
 /* Release a slot's direct-DMA pin (and any per-I/O DMAEntry array). */
