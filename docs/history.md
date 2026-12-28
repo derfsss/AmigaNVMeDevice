@@ -1,5 +1,96 @@
 # nvme.device — Changelog
 
+## Session 18 — 2026-12-28 — v1.72
+
+### A tester's report, 68k callers, SCSI transfers
+
+Started from a report on v1.71 on a real Sam460ex (Kickstart 54.57,
+SmartFilesystem 1.293, a locally changed debug build): with DiskCache DOS
+stopped answering while the volume mounted, and a burst of concurrent
+writes ended in write timeout, Abort timeout and a controller that would
+not stop (CSTS.RDY stayed set).  Neither happened on a QEMU Sam460ex with
+the same Kickstart, filesystem and DiskCache.  **Both are still open**;
+nothing below is known to fix them.  What the investigation and the review
+after it did find:
+
+**Defects**
+
+- *68k jump table.*  `CLT_Vector68K` pointed at the native functions.
+  Exec's own 68k `OpenDevice`/`DoIO`/`CloseDevice` go through the
+  interface and always worked, but a 68k caller that jumps through the
+  vector (`jsr -30(a6)`, the classic `BeginIO()` stub) ran PowerPC code as
+  68k code: a crash in `_manager_BeginIO` on v1.71.  The entries are now
+  `struct EmuTrap` stubs, as in the SDK's `devStdVec.c`.  Every shipping
+  disk driver in Kickstart 54.57 has six such trap records; v1.71 had none.
+- *`Open` returned the device base.*  It must return `io_Error`.
+  `diskcache.library` 3.30 opens the device a second time through
+  `IDevice->Open` and gives up unless the result is 0, so no nvme.device
+  unit was ever cached.
+- *`Open` accepted any request size.*  The OpenDevice autodoc asks new
+  devices to refuse a request that is too small.  `mn_Length` 0 is let
+  through, because hand-built requests often leave it unset.
+- *`TD_REMOVE` was held for ever*, like `TD_ADDCHANGEINT`.  The original
+  trackdisk.device records the handler and completes, so `DoIO(TD_REMOVE)`
+  would have blocked until the last close.  It completes at once now.
+- *`NSCMD_NVME_GETSTATS` ran in the caller's context* and, with a stale
+  SMART cache, issued an admin command there (semaphore, up to 10 s of
+  polling).  It goes to the unit task now.
+- *A rejected PCI candidate* kept the memory and bus-master bits we had
+  set; the command register is put back.
+- *Flush with no free slot* would have been replied as a success
+  (unreachable today).
+- *Version string.*  `$VER:` carried an ISO date; AmigaOS wants
+  `(dd.mm.yyyy)`.
+
+**New: transfers through `HD_SCSICMD`**
+
+READ and WRITE (6/10/12/16), VERIFY (10/12/16, without BYTCHK), REQUEST
+SENSE, START STOP UNIT and PREVENT ALLOW MEDIUM REMOVAL.  Filesystems and
+partitioning tools fall back to these when they do not use TD64 or NSD;
+up to v1.71 they got ILLEGAL REQUEST.  A transfer that fails because of a
+timeout or a controller reset is reported as ABORTED COMMAND, so that a
+caller does not mark good blocks bad; only what the drive reports about
+the data is a MEDIUM ERROR.
+
+**Checked against the autodocs, no change needed**
+
+`StartDMA`/`GetDMAList`/`EndDMA`, `AddIntServer`/`RemIntServer`,
+`AddResetCallback`, `AbortIO`, the PCI `Lock`/`GetResourceRange` sequence
+of expansion.library, `AnnounceDevice`, timer.device use in the unit task.
+
+**Known and left as it is**
+
+- mounter.library initialises at priority -45 in Kickstart 54.57, after
+  this driver (0).  The announce in `DiscoverUnits` therefore finds no
+  mounter there, and partitions are found through `diskboot.config`.  The
+  shipping fixed-disk drivers do not announce either.
+- Admin commands poll for their completion, up to 10 s, on the unit task.
+  Making them interrupt-driven touches the masking rules of
+  `include/nvme_irq.h` and cannot be proven without real hardware.
+- `virtioscsi.device` in the same Kickstart has no trap records: probably
+  the same 68k jump table defect, in that project.
+
+**Tested on QEMU Sam460ex** (Kickstart 54.57, SmartFilesystem 1.293,
+diskcache.library 3.30, one controller, namespaces of 477 GiB and 8 GiB)
+
+| Driver | Result |
+|---|---|
+| debug | `m68k_nvme` 10/10 on both units; `regress_nvme` 35/35; `stress_nvme` on both units; `test_nvme` 26/26; recovery modes `reset`, `lost`, `burst`, `admin`, `dead`, with a SCSI READ interrupted in `reset` and `lost` |
+| release | `m68k_nvme` 10/10; `regress_nvme` 35/35 on both units; `admin`; `stress_nvme`; `test_nvme` 26/26; 71 files copied to an SFS volume through DiskCache, identical after a reboot |
+
+`m68k_nvme` on v1.71: the three exec calls pass, `jsr -30(a6)` crashes.
+`burst` and `admin` had not run on a Sam460ex before; they need a second
+namespace on the same controller.
+
+The raw-write tests write under a mounted filesystem.  Run on a volume
+that is in use, they overwrite its blocks (SFS then reports a block id
+error); restore the image afterwards, and do filesystem tests first.
+
+**Not tested:** real hardware; Pegasos2 and AmigaOne with this version; a
+compiled 68k program (the caller is hand-assembled 68k code run through
+`IExec->Emulate`); a real SCSI-direct filesystem or tool on the new
+READ/WRITE commands; polling mode.
+
 ## Session 17 — 2026-12-23 — v1.71
 
 ### Review against the e1000e and virtio-scsi drivers
@@ -87,7 +178,7 @@ by two programs at once, rebuilds its queues and works.
 `stress_nvme` reported corruption for more than 4 rounds: the test compared
 with round 0 data that later rounds had rewritten.  Fixed in the test.
 
-**Not tested:** real hardware; 68k callers of the jump table; polling mode
+**Not tested:** real hardware; 68k callers of the jump table (see Session 18); polling mode
 (no interrupt); an Abort the controller accepts (QEMU declines them all);
 throughput against v1.70.  QEMU has no caches and accepts misaligned PRPs, so those
 two rest on the specifications.  SCSI READ/WRITE through `HD_SCSICMD` is
