@@ -66,6 +66,10 @@ REL_TARGET = $(BUILD_DIR)/nvme.device
 # The same driver without the mounter.library announce (src/mount.c).
 NOAUTO_TARGET = $(BUILD_DIR)/nvme.device.noautomount
 NOAUTO_MOUNT_OBJ = $(REL_DIR)/mount.noauto.o
+# Test variant: every transfer through the bounce buffers, no direct DMA.
+BOUNCE_TARGET = $(BUILD_DIR)/nvme.device.bounce
+BOUNCE_SWAP   = nvme/nvme_io nvme/nvme_admin device Init
+BOUNCE_OBJS   = $(patsubst %,$(REL_DIR)/%.bounce.o,$(BOUNCE_SWAP))
 DBG_TARGET = $(BUILD_DIR)/nvme.device.debug
 REL_TEST   = $(BUILD_DIR)/test_nvme
 DBG_TEST   = $(BUILD_DIR)/test_nvme.debug
@@ -104,7 +108,7 @@ DBG_OBJ = $(patsubst src/%.c, $(DBG_DIR)/%.o, $(SRC))
 # Default target builds both flavours so you always get a matched pair.
 all: release debug
 
-release: $(REL_TARGET) $(NOAUTO_TARGET) $(REL_TEST) $(REL_STATS) $(REL_STRESS) $(REL_PERSIST) $(REL_REGRESS) $(REL_M68K)
+release: $(REL_TARGET) $(NOAUTO_TARGET) $(BOUNCE_TARGET) $(REL_TEST) $(REL_STATS) $(REL_STRESS) $(REL_PERSIST) $(REL_REGRESS) $(REL_M68K)
 
 debug: $(DBG_TARGET) $(DBG_TEST) $(DBG_STATS)
 
@@ -119,6 +123,15 @@ $(NOAUTO_MOUNT_OBJ): src/mount.c
 
 $(NOAUTO_TARGET): $(REL_OBJ) $(NOAUTO_MOUNT_OBJ)
 	$(CC) $(patsubst $(REL_DIR)/mount.o,$(NOAUTO_MOUNT_OBJ),$(REL_OBJ)) -o $@ $(LDFLAGS)
+
+# Same objects in the same order, the BOUNCE_SWAP ones compiled again
+# (device.c and Init.c only for the version string).
+$(REL_DIR)/%.bounce.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON_CFLAGS) -DNVME_ALL_BOUNCE -c $< -o $@
+
+$(BOUNCE_TARGET): $(REL_OBJ) $(BOUNCE_OBJS)
+	$(CC) $(foreach o,$(REL_OBJ),$(if $(filter $(o),$(patsubst %,$(REL_DIR)/%.o,$(BOUNCE_SWAP))),$(o:.o=.bounce.o),$(o))) -o $@ $(LDFLAGS)
 
 $(REL_TEST): tests/test_nvme.c $(REL_TARGET)
 	@mkdir -p $(BUILD_DIR)
@@ -207,6 +220,7 @@ dist: release debug nvme.readme diskboot.config.sample
 	cp -f $(REL_STATS)              $(DIST_STAGE)/content/nvme_stats
 	cp -f $(DBG_TARGET)             $(DIST_STAGE)/nvme.device.debug
 	cp -f $(NOAUTO_TARGET)          $(DIST_STAGE)/nvme.device.noautomount
+	cp -f $(BOUNCE_TARGET)          $(DIST_STAGE)/nvme.device.bounce
 	cp -f $(REL_TEST)               $(DIST_STAGE)/test_nvme
 	cp -f installer/install.py             $(DIST_STAGE)/install.py
 	cp -f installer/install.py.info        $(DIST_STAGE)/install.py.info

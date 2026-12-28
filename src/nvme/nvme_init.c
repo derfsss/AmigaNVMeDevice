@@ -81,6 +81,15 @@ static void bus_master_off(struct NVMeController *ctrl)
     UWORD cmd = ctrl->pciDevice->ReadConfigWord(PCI_COMMAND);
     cmd &= (UWORD)~PCI_COMMAND_MASTER;
     ctrl->pciDevice->WriteConfigWord(PCI_COMMAND, cmd);
+    /* The buffers of the commands in flight go back to their owners only
+     * if this took (nvme_io.c:rebuild_queues). */
+    if (ctrl->pciDevice->ReadConfigWord(PCI_COMMAND) & PCI_COMMAND_MASTER) {
+        struct ExecIFace *IExec = ctrl->dev_base->IExec;
+        ctrl->dma_running = TRUE;
+        IExec->DebugPrintF("[%s] controller %lu: bus mastering could not be"
+                           " turned off - its DMA is NOT known to have stopped\n",
+                           DEVNAME, ctrl->ctrl_idx);
+    }
 }
 
 BOOL NVMe_StopDMA(struct NVMeController *ctrl)
@@ -92,8 +101,10 @@ BOOL NVMe_StopDMA(struct NVMeController *ctrl)
     if (cc != 0xFFFFFFFFu) {
         if (cc & NVME_CC_EN)
             NVME_W32(base, NULL, NVME_REG_CC, cc & ~NVME_CC_EN);
-        if (wait_csts(ctrl, NVME_CSTS_RDY, 0, ctrl->ready_ticks, FALSE, "stop"))
+        if (wait_csts(ctrl, NVME_CSTS_RDY, 0, ctrl->ready_ticks, FALSE, "stop")) {
+            ctrl->dma_running = FALSE;
             return TRUE;
+        }
     }
     bus_master_off(ctrl);
     return FALSE;

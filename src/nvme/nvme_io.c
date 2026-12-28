@@ -131,6 +131,11 @@ static BOOL should_use_bounce(ULONG byte_length, APTR data_virt,
 {
     if (byte_length > NVME_BOUNCE_SIZE)
         return FALSE;
+#ifdef NVME_ALL_BOUNCE
+    /* Test variant (build/nvme.device.bounce): never direct DMA.  The
+     * transfer size is capped at NVME_BOUNCE_SIZE (nvme_admin.c). */
+    return TRUE;
+#endif
 
     ULONG min_direct = NVME_DIRECT_MIN_PAGES * page_size;
     if (byte_length < min_direct)
@@ -175,6 +180,11 @@ static void release_direct_dma(struct ExecIFace *IExec, struct NVMeInflight *inf
         return;
     BOOL  is_pool    = (inf->dma_flags & 0x80000000u) != 0;
     ULONG end_flags  = inf->dma_flags & ~0x80000000u;
+    /* After a read: drop any line of the buffer that came into the cache
+     * while the controller was writing the memory under it (see the
+     * submit side). */
+    if (!inf->is_write)
+        nvme_cache_flush(inf->dma_buf, inf->dma_size);
     IExec->EndDMA(inf->dma_buf, inf->dma_size, end_flags);
     NVME_LEAK_DEC(nvme_leak_dma);
     if (!is_pool) {
@@ -340,9 +350,9 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
         /* Direct DMA — StartDMA on the user buffer itself.
          *   DMA_ReadFromRAM = device reads from RAM (write command)
          *   0               = device writes to RAM (read command)
-         * StartDMA flushes (or invalidates) the user buffer, EndDMA in
-         * Harvest does the matching operation — this is the documented
-         * per-transfer contract and needs no help from us.
+         * StartDMA is documented to flush (or invalidate) the user buffer
+         * and EndDMA in Harvest to do the matching operation.  Since v1.73
+         * we do not rely on that: see the nvme_cache_flush below.
          *
          * We reuse the slot's pre-allocated DMAEntry pool whenever the
          * reported entry count fits; a per-I/O AllocSysObjectTags call
@@ -386,6 +396,13 @@ LONG NVMeIO_SubmitNoRing(struct NVMeBase *devBase, struct NVMeUnit *unit,
         }
 
         IExec->GetDMAList(data_virt, byte_length, flags, dma_list);
+        /* v1.73: do not rely on StartDMA for the caller's buffer.  A write
+         * on a real Sam460ex (v1.71) left wrong bytes on the disk only on
+         * this path; the bounce path, which flushes its buffer itself,
+         * was right.  Write: push the caller's data out of the cache
+         * before the controller reads the memory.  Read: no dirty line
+         * may be left to be written back over the controller's data. */
+        nvme_cache_flush(data_virt, byte_length);
         inf->dma_list    = dma_list;
         inf->dma_flags   = flags | (dma_list_is_pool ? 0x80000000u : 0u);
         inf->dma_buf     = data_virt;
@@ -640,7 +657,28 @@ static void rebuild_queues(struct NVMeBase *devBase, struct NVMeUnit *unit)
     unit->io_cq_isr_pos = NVME_ISR_POS_NONE;
 
     /* NVMe_ResetController raised the epoch only after it had stopped all
-     * DMA, so the buffers can go back to their owners now. */
+     * DMA, so the buffers can go back to their owners now.
+     *
+     * Unless it could not stop it (v1.73): the controller neither disabled
+     * nor lost bus mastering.  A read that went straight into its caller's
+     * memory may then still be written by the controller, and replying the
+     * request would let the caller free that memory.  Nothing is safe to
+     * hand back, so this unit stops for good with its requests unanswered.
+     * A unit with no such read in flight carries on and fails fast. */
+    if (ctrl->dma_running) {
+        for (LONG i = 0; i < NVME_MAX_INFLIGHT; i++) {
+            struct NVMeInflight *inf = &unit->inflight[i];
+            if (inf->ioreq && !inf->use_bounce && !inf->is_write && inf->dma_list) {
+                devBase->IExec->DebugPrintF(
+                    "[%s] unit %lu: a read is in flight into caller memory and"
+                    " the controller cannot be stopped - this unit answers no"
+                    " more requests until the next boot\n",
+                    DEVNAME, unit->unit_num);
+                for (;;)
+                    devBase->IExec->Wait(0);
+            }
+        }
+    }
     for (LONG i = 0; i < NVME_MAX_INFLIGHT; i++) {
         if (unit->inflight[i].ioreq) {
             unit->stats.err_abort++;

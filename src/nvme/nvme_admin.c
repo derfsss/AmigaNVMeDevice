@@ -257,6 +257,11 @@ BOOL NVMe_IdentifyController(struct NVMeController *ctrl)
         if (mdts_bytes < ctrl->max_transfer_bytes)
             ctrl->max_transfer_bytes = (ULONG)mdts_bytes;
     }
+#ifdef NVME_ALL_BOUNCE
+    /* Test variant: every transfer must fit a bounce buffer. */
+    if (ctrl->max_transfer_bytes > NVME_BOUNCE_SIZE)
+        ctrl->max_transfer_bytes = NVME_BOUNCE_SIZE;
+#endif
 
     /* NVMe 1.4 Identify Controller puts Optional NVM Command Support
      * (ONCS) at bytes 520-521 and Volatile Write Cache (VWC) at byte

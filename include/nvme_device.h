@@ -243,6 +243,8 @@ struct NVMeController {
     /* Recovery (NVMe_ResetController), changed under io_lock. */
     volatile ULONG           reset_epoch;   /* +1 per reset; see NVMeUnit.epoch */
     volatile BOOL            dead;          /* given up: every transfer fails */
+    volatile BOOL            dma_running;   /* neither CC.EN=0 nor bus-master-off took:
+                                             * the controller may still write memory */
     ULONG                    resets_in_row; /* since the last good completion */
 
     /* Shared 4 KiB Identify / Get Log Page scratch buffer. */
