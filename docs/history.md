@@ -54,9 +54,11 @@ the data is a MEDIUM ERROR.
 
 **Checked against the autodocs, no change needed**
 
-`StartDMA`/`GetDMAList`/`EndDMA`, `AddIntServer`/`RemIntServer`,
-`AddResetCallback`, `AbortIO`, the PCI `Lock`/`GetResourceRange` sequence
-of expansion.library, `AnnounceDevice`, timer.device use in the unit task.
+`StartDMA`/`GetDMAList`/`EndDMA`, `AddIntServer`, `AddResetCallback`,
+`AbortIO`, the PCI `Lock`/`GetResourceRange` sequence of
+expansion.library, `AnnounceDevice`.  Not compared with their autodocs:
+`RemIntServer`, timer.device.  Not read line by line: `nvme_leak.c` and
+most headers.
 
 **Known and left as it is**
 
@@ -67,6 +69,13 @@ of expansion.library, `AnnounceDevice`, timer.device use in the unit task.
 - Admin commands poll for their completion, up to 10 s, on the unit task.
   Making them interrupt-driven touches the masking rules of
   `include/nvme_irq.h` and cannot be proven without real hardware.
+- `lib_OpenCnt` is changed outside `open_lock`, on purpose in `Open`
+  (counted first, so that an Expunge during a unit start finds the
+  device open).
+- `HD_SCSICMD` transfers take their direction from the opcode;
+  `SCSIF_READ`/`SCSIF_WRITE` is not cross-checked.  Namespace Not Ready
+  and Reservation Conflict share an `io_Error` with media errors and so
+  come back as MEDIUM ERROR.  MODE SENSE pages 3 and 4 are not offered.
 - `virtioscsi.device` in the same Kickstart has no trap records: probably
   the same 68k jump table defect, in that project.
 
@@ -84,7 +93,8 @@ namespace on the same controller.
 
 The raw-write tests write under a mounted filesystem.  Run on a volume
 that is in use, they overwrite its blocks (SFS then reports a block id
-error); restore the image afterwards, and do filesystem tests first.
+error: seen here, and traced to the 6 MiB pattern `test_nvme` writes at
+1 MiB); restore the image afterwards, and do filesystem tests first.
 
 **Not tested:** real hardware; Pegasos2 and AmigaOne with this version; a
 compiled 68k program (the caller is hand-assembled 68k code run through

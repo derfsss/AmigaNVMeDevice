@@ -146,7 +146,9 @@ for register access, so the AmigaOne cannot support NVMe.
 - Confirm QEMU version supports nvme device emulation
 
 **Filesystem not mounting:**
-- Check that mounter.library announce is implemented in unit_discovery.c
+- The mounter.library announce in unit_discovery.c usually finds no
+  mounter (it initialises after the driver); mounting rests on the next
+  point
 - Ensure `diskboot.config` contains `nvme.device 1 1`
 - Ensure a VirtIO SCSI device is present in QEMU config (diskboot.kmod requirement)
 - Add explicit `MountList` entry for the NVMe unit if auto-mount fails

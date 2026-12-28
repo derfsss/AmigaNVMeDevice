@@ -2,7 +2,7 @@
  * Close.c — driver-manager Close vector (_manager_Close).
  *
  * Decrements the unit open count.  On the LAST close of a unit, any held
- * TD_ADDCHANGEINT / TD_REMOVE requests are replied.
+ * TD_ADDCHANGEINT requests are replied.
  *
  * The unit's I/O task keeps running.  Stopping it would mean freeing
  * rings and buffers the controller may still write to, and the mounter

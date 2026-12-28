@@ -14,7 +14,9 @@
  *   2. Identify Namespace (CNS=0) — populates block_size / total_blocks.
  *   3. Allocate the I/O SQ and CQ (device-shared, see nvme_dma.h).
  *   4. Admin Create I/O CQ (IEN=1), then Admin Create I/O SQ.
- *   5. Add unit to devBase->global_units[] and announce via mounter.
+ *   5. Add unit to devBase->global_units[] and announce via mounter,
+ *      if it is there: in Kickstart 54.57 mounter.library initialises
+ *      after us, and partitions are found through diskboot.config.
  *
  * Unit tasks are NOT spawned here — they start lazily on first Open().
  *
