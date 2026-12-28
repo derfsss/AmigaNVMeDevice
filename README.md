@@ -30,7 +30,7 @@ cleanly and the system boots normally.
 |---|---|---|
 | QEMU Pegasos2 | Marvell MV64361 | Tested end-to-end, boots from NVMe |
 | QEMU SAM460ex | AMCC 460EX | Tested end-to-end |
-| QEMU AmigaOne | Mai Logic Articia S (emulated) | Tested end-to-end (driver repairs the OS's half-programmed 64-bit BAR) |
+| QEMU AmigaOne | Mai Logic Articia S (emulated) | I/O and filesystem tested (driver repairs the OS's half-programmed 64-bit BAR). v1.72 and v1.71 do not boot *from* an NVMe partition here: the boot stops at the boot picture; cause open, taken to be specific to this machine |
 | AmigaOne X1000 | PA6T "Nemo" | Expected to work — has a free PCIe slot for an NVMe adapter card; awaiting confirmation |
 | AmigaOne X5000 | QorIQ P5020/P5040 | Expected to work — has a free PCIe slot for an NVMe adapter card; awaiting confirmation |
 | Other real machines (Pegasos II, Sam440ep, Sam460ex, A1222, AmigaOne XE/SE) | various | **Not applicable** — no available PCIe slot for an NVMe drive (PCI/AGP only, or the PCIe lanes are already occupied), so the driver has nothing to find; it declines to load cleanly |
@@ -313,6 +313,8 @@ Recent milestones:
   longer crash (the 68k jump table was not made of trap stubs); `Open`
   returns the error code, so DiskCache now caches nvme.device units;
   READ/WRITE/VERIFY and REQUEST SENSE through `HD_SCSICMD`;
+  partitions are mounted through mounter.library during boot without a
+  `diskboot.config` line (`nvme.device.noautomount` switches that off);
   `TD_REMOVE` completes at once; the statistics command no longer runs
   in the caller's context; version string in AmigaOS date format; new
   `m68k_nvme` test

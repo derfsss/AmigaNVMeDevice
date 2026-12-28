@@ -115,6 +115,9 @@ usbsys (-48), the boot menu (-50) and strap (-60).
   lower boot priority the machine boots from its system disk and the
   NVMe volume (a full copy of the system) is mounted and readable.  The
   same test passes on QEMU Sam460ex and Pegasos2.  Cause not found.
+  The author watched the boot and takes it to be specific to the
+  AmigaOne machine (perhaps its Articia bridge); 1.72 was released as a
+  beta with this as a known limitation.
 - Not tried: a machine without diskboot.kmod; GPT; a controller that
   does not answer (the 10 s time-out never ran).
 
