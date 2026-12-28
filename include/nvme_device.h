@@ -332,6 +332,11 @@ struct NVMeBase {
 /* Function prototypes for device manager interface                    */
 /* ------------------------------------------------------------------ */
 
+/* mount.c: the second Resident, which announces the units to
+ * mounter.library once that exists. */
+extern struct NVMeBase *nvme_mount_base;
+APTR NVMe_MountInit(APTR dummy, BPTR seglist, struct ExecBase *sysbase);
+
 struct Library      *_manager_Init(struct Library *library, BPTR seglist, struct Interface *exec);
 LONG                 _manager_Open(struct DeviceManagerInterface *Self, struct IOStdReq *ioreq,
                                    ULONG unitNum, ULONG flags);

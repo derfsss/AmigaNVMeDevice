@@ -220,6 +220,7 @@ struct Library *_manager_Init(struct Library *library, BPTR seglist, struct Inte
     DLOG(iexec, "[nvme.device:Init] Initialised — %lu controller(s),"
                 " %lu unit(s) online; interrupts armed at first Open\n",
          devBase->num_controllers, devBase->num_global_units);
+    nvme_mount_base = devBase;       /* for the mount Resident (mount.c) */
     return (struct Library *)devBase;
 
 err:

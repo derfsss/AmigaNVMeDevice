@@ -21,7 +21,7 @@
  *     9. Identify Active NSID List (CNS=2)
  *    10. For each NSID (up to the granted queue count): Identify
  *        Namespace (CNS=0), allocate I/O SQ+CQ, Admin Create CQ, Admin
- *        Create SQ, announce to mounter.library.
+ *        Create SQ.
  *
  * All admin commands use polling; interrupt vector 0 stays masked until
  * a unit task is running and unmasks it.

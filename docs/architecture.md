@@ -102,7 +102,10 @@ Obtain, Release, NULL, NULL, Open, Close, Expunge, NULL, BeginIO, AbortIO, (APTR
    - `InitNVMe(ctrl)` — reset, enable, identify (captures model/serial/FW)
    - `InstallNVMeInterrupt(ctrl)` — per-controller ISR install (non-fatal)
    - `DiscoverUnits(ctrl)` — namespace enumeration → `ctrl->units[]` +
-     `devBase->global_units[]`; announce to mounter.library
+     `devBase->global_units[]`
+   - later in the boot, at resident priority -47: `NVMe_MountInit`
+     (`src/mount.c`) announces to mounter.library every unit that
+     diskboot.kmod has not opened, and waits up to 10 s for it
 6. Unmask `INTMC` on each controller that has a live IRQ vector
 7. Success log: `[nvme.device:Init] Initialised — N controller(s), M unit(s) online`
 
@@ -344,7 +347,8 @@ src/
   Close.c            — Unit shutdown on last close (signal-handshake)
   Expunge.c          — Full reverse-order teardown + debug-only leak dump
   BeginIO.c          — Inline command dispatch, async queue, NSCMD_NVME_GETSTATS
-  unit_discovery.c   — Per-controller namespace enumeration + mounter.library announce
+  unit_discovery.c   — Per-controller namespace enumeration
+  mount.c            — Second Resident (pri -47): announces the units to mounter.library
   unit_task.c        — Per-unit async I/O task, inflight pipeline, TD_GETGEOMETRY, HD_SCSICMD dispatch
   compat.c           — memset/memcpy for -nostartfiles driver context
   nvme_mmu.c         — BAR0 cache-inhibit + guarded MMU attrs

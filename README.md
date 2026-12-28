@@ -110,11 +110,14 @@ qemu-system-ppc -M pegasos2 \
 
 Notes:
 
-- `kickstart.zip` must contain `nvme.device`, a Kicklayout entry, and a
-  `diskboot.config` with an `nvme.device` line (see Installation).
-- `diskboot.kmod` only activates its scan pipeline when it finds at
-  least one controller it recognises, so keep a VirtIO SCSI controller
-  on the command line even with no drives attached.
+- `kickstart.zip` must contain `nvme.device` and a Kicklayout entry.
+  A `diskboot.config` line for `nvme.device` is optional since v1.72
+  (see Installation).
+- With a `diskboot.config` line: `diskboot.kmod` only activates its scan
+  pipeline when it finds at least one controller it recognises, so keep
+  a VirtIO SCSI controller on the command line even with no drives
+  attached.  Whether the mounter.library path needs that controller has
+  not been tried.
 - Full details, including booting AmigaOS *from* the NVMe disk, are in
   [docs/nvme_boot_strategy.md](docs/nvme_boot_strategy.md).
 
@@ -130,8 +133,13 @@ Notes:
    MODULE Kickstart/nvme.device
    ```
 
-3. Add an entry to `Kickstart/diskboot.config` so `diskboot.kmod`
-   scans the device for bootable partitions:
+3. Optional since v1.72: the driver hands every unit that
+   `diskboot.kmod` has not taken to mounter.library during boot, which
+   mounts its partitions (tested on QEMU Sam460ex, Kickstart 54.57,
+   mounter.library 53.20; booting *from* an NVMe partition this way has
+   not been tried).  On a Kickstart without mounter.library, or to keep
+   the earlier behaviour, add an entry to `Kickstart/diskboot.config`
+   so `diskboot.kmod` scans the device for bootable partitions:
 
    ```
    nvme.device 1 1
@@ -139,7 +147,8 @@ Notes:
 
    (`1 1` = one unit, mount as hard disk.  Raise the unit count for
    multi-namespace or multi-controller setups — see
-   `diskboot.config.sample`.)
+   `diskboot.config.sample`.  Units beyond the count go to
+   mounter.library; no unit is mounted twice.)
 
 4. Reboot.  Namespaces appear as `nvme.device` units 0…n and can be
    partitioned with Media Toolbox as usual.
@@ -203,7 +212,8 @@ src/
   Open.c / Close.c      Unit open/close, lazy unit-task lifecycle
   Expunge.c             Reverse-order teardown + debug leak report
   BeginIO.c             Command dispatch (inline / held / async / stats)
-  unit_discovery.c      Namespace enumeration + mounter announcement
+  unit_discovery.c      Namespace enumeration
+  mount.c               Second Resident: mounter.library announcement
   unit_task.c           Per-unit async I/O task, SCSI synthesis,
                         MDTS chunking
   nvme/

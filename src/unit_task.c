@@ -643,6 +643,8 @@ static void scsi_read_write(struct NVMeBase *devBase, struct NVMeUnit *unit,
         if (err == IOERR_BADADDRESS)
             fill_auto_sense(scsi, NVME_SSK_MEDIUM_ERROR,
                             is_write ? 0x0C : 0x11, 0x00);
+        else if (err == IOERR_UNITBUSY)     /* Namespace Not Ready */
+            fill_auto_sense(scsi, NVME_SSK_NOT_READY, 0x04, 0x00);
         else
             fill_auto_sense(scsi, NVME_SSK_ABORTED_COMMAND, 0x00, 0x00);
         ioreq->io_Error = HFERR_BadStatus;

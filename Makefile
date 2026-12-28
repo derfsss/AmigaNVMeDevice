@@ -85,7 +85,7 @@ DOCKER_IMAGE     ?= walkero/amigagccondocker:os4-gcc11
 
 # Sources -------------------------------------------------------------------
 SRC = src/device.c src/Init.c src/Open.c src/Close.c src/Expunge.c src/BeginIO.c \
-      src/unit_discovery.c src/unit_task.c \
+      src/unit_discovery.c src/unit_task.c src/mount.c \
       src/nvme/nvme_init.c src/nvme/nvme_io.c src/nvme/nvme_admin.c src/nvme/nvme_irq.c \
       src/pci/pci_discovery.c src/pci/platform_detect.c \
       src/scsi_cmds/scsi_ata_passthrough.c src/scsi_cmds/scsi_log_sense.c \

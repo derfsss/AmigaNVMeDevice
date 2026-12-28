@@ -7,8 +7,8 @@
  * DiscoverUnits walks the active NSID list returned by Identify CNS=2
  * and, for each namespace, allocates a NVMeUnit, sets up its I/O SQ/CQ
  * pair, issues the Admin Create CQ + Create SQ commands to register the
- * queues with the controller, and announces the unit to mounter.library
- * so diskboot.kmod and SmartFilesystem can pick it up.
+ * queues with the controller.  The units are announced to
+ * mounter.library later in the boot (src/mount.c).
  *
  * Unit tasks are NOT started here — they start lazily on the first
  * Open() of each unit (see src/Open.c).

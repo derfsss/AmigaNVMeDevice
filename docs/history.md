@@ -41,6 +41,36 @@ after it did find:
   (unreachable today).
 - *Version string.*  `$VER:` carried an ISO date; AmigaOS wants
   `(dd.mm.yyyy)`.
+- *Namespace Not Ready and Reservation Conflict* shared `io_Error` with
+  media errors.  They are `IOERR_UNITBUSY` and `HFERR_BadStatus` now, and
+  a SCSI transfer reports NOT READY for the first; neither can be taken
+  for a bad block.  (Not provoked on QEMU.)
+
+**New: units announced to mounter.library during boot**
+
+The announce in `DiscoverUnits` never reached a mounter: the driver
+initialises at priority 0, mounter.library at -45.  The module now has a
+second Resident, "nvme.device mount" at -47 (`src/mount.c`), which does
+what the mounter autodoc describes for a driver that is there before DOS:
+`AnnounceDevice` with `MNTA_AnnounceCompletedHook`, then a wait for the
+hook with a time-out of its own (10 s).  Seen in the boot's debug log on
+QEMU Sam460ex: diskboot (-45), mounter.library (-45) and its mediaboot
+module (-46), then this Resident; "Mounter Task" opens the unit, reads
+the partition table and adds the boot node; the hook is called; then
+usbsys (-48), the boot menu (-50) and strap (-60).
+
+- Without an `nvme.device` line in `diskboot.config` the partition is
+  mounted (release and debug driver).  The line is no longer needed
+  where the Kickstart has mounter.library.
+- With the line, diskboot.kmod has opened the unit before the mounter
+  exists.  Announcing it as well gave the partition a second DOS device
+  (`NV0.0:`, "No disk present") with a second SmartFilesystem on the
+  same blocks; seen once, with the first form of this code.  A unit that
+  has been opened by then is therefore not announced.  Units beyond the
+  count in the line are.
+- Not tried: booting from an NVMe partition mounted this way; a machine
+  without diskboot.kmod or without a VirtIO SCSI controller; two
+  namespaces; a controller that does not answer (the 10 s time-out).
 
 **New: transfers through `HD_SCSICMD`**
 
@@ -56,16 +86,12 @@ the data is a MEDIUM ERROR.
 
 `StartDMA`/`GetDMAList`/`EndDMA`, `AddIntServer`, `AddResetCallback`,
 `AbortIO`, the PCI `Lock`/`GetResourceRange` sequence of
-expansion.library, `AnnounceDevice`.  Not compared with their autodocs:
-`RemIntServer`, timer.device.  Not read line by line: `nvme_leak.c` and
-most headers.
+expansion.library, `RemIntServer`, timer.device (`TR_ADDREQUEST`, ended
+early with `AbortIO`/`WaitIO`).  `nvme_leak.c` read: nothing found.  Not
+read line by line: most headers.
 
 **Known and left as it is**
 
-- mounter.library initialises at priority -45 in Kickstart 54.57, after
-  this driver (0).  The announce in `DiscoverUnits` therefore finds no
-  mounter there, and partitions are found through `diskboot.config`.  The
-  shipping fixed-disk drivers do not announce either.
 - Admin commands poll for their completion, up to 10 s, on the unit task.
   Making them interrupt-driven touches the masking rules of
   `include/nvme_irq.h` and cannot be proven without real hardware.
@@ -73,11 +99,14 @@ most headers.
   (counted first, so that an Expunge during a unit start finds the
   device open).
 - `HD_SCSICMD` transfers take their direction from the opcode;
-  `SCSIF_READ`/`SCSIF_WRITE` is not cross-checked.  Namespace Not Ready
-  and Reservation Conflict share an `io_Error` with media errors and so
-  come back as MEDIUM ERROR.  MODE SENSE pages 3 and 4 are not offered.
-- `virtioscsi.device` in the same Kickstart has no trap records: probably
-  the same 68k jump table defect, in that project.
+  `SCSIF_READ`/`SCSIF_WRITE` is not cross-checked, because callers set
+  the flag carelessly and the opcode is unambiguous.  MODE SENSE pages 3
+  and 4 are not offered.
+- Other drivers, same 68k jump table defect, measured with
+  `Projects/Testing/m68kdev`: the C `virtioscsi.device` 53.10 in the same
+  Kickstart crashes in the driver on `jsr -30(a6)`; the Rust
+  `virtioscsi.device` 1.2 never answers the request (fixed on VirtioRust's
+  branch `glue-68k-traps`).
 
 **Tested on QEMU Sam460ex** (Kickstart 54.57, SmartFilesystem 1.293,
 diskcache.library 3.30, one controller, namespaces of 477 GiB and 8 GiB)
@@ -86,6 +115,14 @@ diskcache.library 3.30, one controller, namespaces of 477 GiB and 8 GiB)
 |---|---|
 | debug | `m68k_nvme` 10/10 on both units; `regress_nvme` 35/35; `stress_nvme` on both units; `test_nvme` 26/26; recovery modes `reset`, `lost`, `burst`, `admin`, `dead`, with a SCSI READ interrupted in `reset` and `lost` |
 | release | `m68k_nvme` 10/10; `regress_nvme` 35/35 on both units; `admin`; `stress_nvme`; `test_nvme` 26/26; 71 files copied to an SFS volume through DiskCache, identical after a reboot |
+
+After the mount Resident and the status change, on the same machine with
+one namespace: release driver without the `diskboot.config` line, volume
+mounted by the mounter, `m68kdev` 14/14, 71 files copied and identical
+after a reboot; debug driver with the line, mounted once, `m68k_nvme`
+10/10, `regress_nvme` 35/35, `stress_nvme` 22/22, `test_nvme` 26/26,
+`reset`, `lost` and `dead`.  `burst` and `admin` were not repeated (no
+second namespace on this machine).
 
 `m68k_nvme` on v1.71: the three exec calls pass, `jsr -30(a6)` crashes.
 `burst` and `admin` had not run on a Sam460ex before; they need a second

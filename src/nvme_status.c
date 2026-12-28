@@ -45,9 +45,14 @@ LONG NVMe_StatusToIOErr(UWORD status_word)
 
         case 0x80:  /* LBA Out Of Range */
         case 0x81:  /* Capacity Exceeded */
-        case 0x82:  /* Namespace Not Ready */
-        case 0x83:  /* Reservation Conflict */
             return IOERR_BADADDRESS;
+
+        /* Neither says anything about the blocks: a caller must not
+         * take them for a medium error. */
+        case 0x82:  /* Namespace Not Ready */
+            return IOERR_UNITBUSY;
+        case 0x83:  /* Reservation Conflict */
+            return HFERR_BadStatus;
 
         case 0x01:  /* Invalid Command Opcode */
         case 0x02:  /* Invalid Field in Command */

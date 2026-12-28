@@ -146,6 +146,10 @@ static struct TagItem dev_init_tags[] = {
     {TAG_END,          0}
 };
 
+/* After mounter.library (-45) and the modules that start with it (-46),
+ * before the USB stack (-48), the boot menu (-50) and strap (-60). */
+#define NVME_MOUNT_PRI  (-47)
+
 static struct Resident dev_res __attribute__((used, aligned(4))) = {
     RTC_MATCHWORD,
     (struct Resident *)&dev_res,
@@ -156,12 +160,28 @@ static struct Resident dev_res __attribute__((used, aligned(4))) = {
     /* Resident priority 0 matches the system disk drivers (e.g.
      * disk.device): it lets diskboot.kmod evaluate us as a boot-drive
      * candidate.  mounter.library comes up later (priority -45 in
-     * Kickstart 54.57), so the announce in DiscoverUnits usually finds
-     * no mounter and partitions are found through diskboot.config. */
+     * Kickstart 54.57); the Resident below waits for it. */
     0,
     DEVNAME,
     DEVVERSIONSTRING,
     (APTR)dev_init_tags
+};
+
+/* The second Resident: runs NVMe_MountInit (mount.c) once
+ * mounter.library exists and before the boot menu and strap pick a
+ * boot volume (priorities -50 and below).  Not a library: rt_Init is a
+ * plain function and nothing is added to a system list. */
+static struct Resident mount_res __attribute__((used, aligned(4))) = {
+    RTC_MATCHWORD,
+    (struct Resident *)&mount_res,
+    (struct Resident *)(&mount_res + 1),
+    RTF_NATIVE | RTF_COLDSTART,
+    DEVVER,
+    NT_UNKNOWN,
+    NVME_MOUNT_PRI,
+    DEVNAME " mount",
+    DEVVERSIONSTRING,
+    (APTR)NVMe_MountInit
 };
 
 /* Prevent execution as a shell command */

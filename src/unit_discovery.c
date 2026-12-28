@@ -1,7 +1,6 @@
 /*
  * unit_discovery.c — enumerate namespaces on one NVMe controller,
- * build NVMeUnit structs, provision per-unit I/O queues, and announce
- * to mounter.library.
+ * build NVMeUnit structs and provision per-unit I/O queues.
  *
  * Called once per controller from _manager_Init after that controller's
  * admin-queue bring-up.  For each active NSID returned by Identify
@@ -14,9 +13,8 @@
  *   2. Identify Namespace (CNS=0) — populates block_size / total_blocks.
  *   3. Allocate the I/O SQ and CQ (device-shared, see nvme_dma.h).
  *   4. Admin Create I/O CQ (IEN=1), then Admin Create I/O SQ.
- *   5. Add unit to devBase->global_units[] and announce via mounter,
- *      if it is there: in Kickstart 54.57 mounter.library initialises
- *      after us, and partitions are found through diskboot.config.
+ *   5. Add unit to devBase->global_units[].  mounter.library does not
+ *      exist yet; mount.c announces the units to it later in the boot.
  *
  * Unit tasks are NOT spawned here — they start lazily on first Open().
  *
@@ -29,8 +27,6 @@
 #include "version.h"
 #include <exec/exec.h>
 #include <exec/memory.h>
-#include <interfaces/mounter.h>
-#include <libraries/mounter.h>
 
 static void free_unit(struct NVMeBase *devBase, struct NVMeUnit *unit)
 {
@@ -160,29 +156,8 @@ ULONG DiscoverUnits(struct NVMeController *ctrl)
              unit->block_size);
     }
 
-    /* Announce each unit on this controller to mounter.library. */
-    if (brought_up == 0) return 0;
-
-    struct Library      *MounterBase = IExec->OpenLibrary("mounter.library", 0);
-    struct MounterIFace *IMounter    = MounterBase ?
-        (struct MounterIFace *)IExec->GetInterface(MounterBase, "main", 1, NULL)
-                                                  : NULL;
-
-    if (IMounter) {
-        for (ULONG i = ctrl->num_units - brought_up; i < ctrl->num_units; i++) {
-            struct NVMeUnit *u = ctrl->units[i];
-            DLOG(IExec, "[nvme.device:discovery] Announcing unit %lu\n",
-                 u->unit_num);
-            u->announced = IMounter->AnnounceDeviceTags(DEVNAME, u->unit_num,
-                                                        TAG_END) ? TRUE : FALSE;
-        }
-        IExec->DropInterface((struct Interface *)IMounter);
-    } else {
-        DLOG(IExec, "[nvme.device:discovery] mounter.library unavailable\n");
-    }
-
-    if (MounterBase)
-        IExec->CloseLibrary(MounterBase);
-
+    /* The units are announced to mounter.library later, by the mount
+     * Resident (mount.c): the mounter does not exist yet at this point
+     * of the boot. */
     return brought_up;
 }

@@ -69,6 +69,7 @@ BPTR _manager_Expunge(struct DeviceManagerInterface *Self)
     }
 
     seglist = devBase->dev_SegList;
+    nvme_mount_base = NULL;
     IExec->Remove((struct Node *)devBase);
 
     denounce_units(devBase);
