@@ -2,7 +2,7 @@
 
 A native AmigaOS 4.1 Final Edition block-device driver for NVMe SSDs on PCIe — partition, format, mount, and boot from NVMe namespaces.
 
-**Status:** Beta (v1.73) — on a real Sam460ex v1.72 mounts with DiskCache, but v1.71 wrote wrong bytes there in direct transfers from the caller's memory; v1.73 is an attempt at that and is not yet confirmed on the machine (see milestones). v1.73 tested under QEMU on Pegasos2 (no regression; QEMU has no caches, so it cannot show the fix). v1.72 tested under QEMU: SAM460ex and Pegasos2 (including boot-from-NVMe as a Kickstart module), AmigaOne (I/O and filesystem; booting from NVMe stalls there, also with v1.71, cause open); v1.71 validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
+**Status:** Beta (v1.74) — v1.74 reads the processor's time base with the instruction that fits the CPU (see milestones); otherwise as v1.73: on a real Sam460ex v1.72 mounts with DiskCache, but v1.71 wrote wrong bytes there in direct transfers from the caller's memory; v1.73 is an attempt at that and is not yet confirmed on the machine (see milestones). v1.73 tested under QEMU on Pegasos2 (no regression; QEMU has no caches, so it cannot show the fix). v1.72 tested under QEMU: SAM460ex and Pegasos2 (including boot-from-NVMe as a Kickstart module), AmigaOne (I/O and filesystem; booting from NVMe stalls there, also with v1.71, cause open); v1.71 validated end-to-end under QEMU (Pegasos2, SAM460ex, AmigaOne, including boot-from-NVMe); detection and Identify confirmed on a real X5020; the v1.70 cache-coherency and interrupt rework (`docs/review_2026-09-03_memory_perf.md`) awaits real-hardware confirmation on the X1000, X5000 and Sam460ex.
 
 > ⚠️ **Beta — actively under development.** Expect bugs and rough
 > edges; do not rely on it for anything important. Use at your own
@@ -309,6 +309,12 @@ model:
 
 Recent milestones:
 
+- **1.74** — the time base (used for every timeout) is read with the
+  instruction the CPU family has: `mfspr 268/269` on the 4xx (Sam440,
+  Sam460ex) and e500 (A1222) families, `mftb` on all others as before.
+  Earlier versions used `mftb` everywhere, which the A1222's CPU does
+  not have.  Tested on QEMU (Sam460ex, Pegasos II); **not yet confirmed
+  on real hardware.**
 - **1.73** — a real Sam460ex wrote wrong bytes with 1.71, only in
   transfers done directly from the caller's memory.  The driver now
   clears the processor cache for that memory itself, before a transfer

@@ -12,15 +12,15 @@
 
 #define DEVNAME            "nvme.device"
 #define DEVVER             1
-#define DEVREV             73
+#define DEVREV             74
 /* A test variant names itself after the date (make: nvme.device.bounce). */
 #ifdef NVME_ALL_BOUNCE
 #define DEVVARIANT         " bounce-only test build"
 #else
 #define DEVVARIANT         ""
 #endif
-#define DEVVERSIONSTRING   "nvme.device 1.73 (29.12.2026)" DEVVARIANT
-#define VERSION_LOG_STRING "1.73"
+#define DEVVERSIONSTRING   "nvme.device 1.74 (29.12.2026)" DEVVARIANT
+#define VERSION_LOG_STRING "1.74"
 
 #ifndef BUILD_DATE
 #define BUILD_DATE "unknown"

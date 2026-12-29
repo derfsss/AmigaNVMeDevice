@@ -1,5 +1,56 @@
 # nvme.device — Changelog
 
+## Session 20 — 2026-12-29 — v1.74
+
+### The time base is read with the instruction the CPU has
+
+Compared with what a GPU driver project changed for the Sam460ex.  Three
+things came out of it:
+
+- **Time base.**  `nvme_read_tbr` used `mftbu`/`mftb` (opcode 31/371) on
+  every machine; the 1.73 binary has about 50 of them.  That project saw
+  a Program exception at this instruction on a real A1222 (e500v2), and
+  found that the Sam460ex's own firmware is built to use `mfspr 268/269`
+  instead.  Our 1.72 did I/O on a real Sam460ex, so `mftb` is not fatal
+  there (decoded, or emulated by the kernel at the price of an exception
+  per read; which of the two is not known).  The SPR form in turn is not
+  valid on a G3/G4 (Pegasos II, AmigaOne XE).  So `_manager_Init` now
+  reads `GCIT_Family` and sets `nvme_tb_spr`: `CPUFAMILY_4XX` and
+  `CPUFAMILY_E500` read with `mfspr 268/269`, every other family keeps
+  `mftb` (proven on a real X5020 and on QEMU's Pegasos II).  The debug
+  build logs the family and the form chosen.
+- **A caller's buffer used for DMA.**  Their code writes the buffer back
+  before the device reads it and drops the CPU's lines before `EndDMA`
+  after the device wrote it.  That is what v1.73 does (`nvme_cache_flush`
+  after `GetDMAList`, for reads and writes, and before `EndDMA` of a
+  read).  Checked again, nothing changed.  Their path is not proven on a
+  Sam460ex either; it relies on `StartDMA` for the write-back, which is
+  exactly what our tester's result puts in doubt.
+- **Cache-inhibited pages for driver-owned DMA memory.**  They mark such
+  pages cache-inhibited (not guarded) once at allocation and have logs
+  from real Sam460ex machines showing the attribute set and read back.
+  Not taken over: our rings and bounce buffers are kept right by explicit
+  flushes, and that path was right on the tester's machine.  It does show
+  that the "hash-MMU only" limit of `RING_CI` may be out of date; the
+  default stays off.
+
+QEMU accepts both instruction forms on every machine, so the runs there
+show only that the selection works and nothing regressed.  Not confirmed
+on real hardware.
+
+**Runs (QEMU, the driver loaded from DEVS:, a blank 1 GB namespace).**
+The built binaries hold both forms (checked in the disassembly by
+opcode: 31/371 and 31/339 with SPR 268/269).
+
+| machine | family, form chosen (debug log) | debug driver | release driver |
+|---|---|---|---|
+| Sam460ex | 4, `mfspr 268/269` | `test_nvme` 25/0, `stress_nvme` 12/0, `m68k_nvme` 10/0, `regress_nvme` 30/0 | 25/0, 12/0, 10/0 |
+| Pegasos II | 3, `mftb` | 25/0, 12/0, 10/0, 30/0 | 25/0, 12/0, 10/0 |
+
+All error counters 0.  `regress_nvme` includes the timeout and recovery
+modes, so the time base counts at the reported rate with either form.
+The bounce-only and noautomount variants were built, not run.
+
 ## Session 19 — 2026-12-29 — v1.73
 
 ### Wrong bytes on the direct-DMA path of a real Sam460ex

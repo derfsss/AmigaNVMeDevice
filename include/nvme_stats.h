@@ -30,15 +30,37 @@
 
 /* PPC Time Base Register read: a 64-bit monotonic tick counter.  Avoids
  * the cost of going through timer.device on the hot path and avoids
- * pulling the timer interface into the ISR context. */
+ * pulling the timer interface into the ISR context.
+ *
+ * Two encodings exist and no CPU family is sure to take both (v1.74):
+ *   - mftb/mftbu (opcode 31/371): the classic form.  The G3/G4 of the
+ *     Pegasos II and AmigaOne XE have only this one.  The e500v2 of the
+ *     A1222 does not decode it (a Program exception was seen there with
+ *     another driver), and the 440/460 cores of the Sam440/460 are not
+ *     meant to: their own firmware is built to use the other form.
+ *   - mfspr 268/269 (TBL/TBU): the Book E form, right on the 4xx and e500
+ *     families.
+ * nvme_tb_spr is set once in _manager_Init from GetCPUInfo's GCIT_Family,
+ * before the first read: 4xx and e500 take the mfspr form, every other
+ * family keeps mftb, which is the form proven on a real X5020 (e5500) and
+ * on QEMU's Pegasos II.  Driver only; the tools do not read the time base. */
+extern uint32 nvme_tb_spr;
 static inline uint64 nvme_read_tbr(void)
 {
     uint32 hi, lo, hi2;
-    do {
-        __asm__ volatile ("mftbu %0" : "=r"(hi));
-        __asm__ volatile ("mftb  %0" : "=r"(lo));
-        __asm__ volatile ("mftbu %0" : "=r"(hi2));
-    } while (hi != hi2);
+    if (nvme_tb_spr) {
+        do {
+            __asm__ volatile ("mfspr %0,269" : "=r"(hi));
+            __asm__ volatile ("mfspr %0,268" : "=r"(lo));
+            __asm__ volatile ("mfspr %0,269" : "=r"(hi2));
+        } while (hi != hi2);
+    } else {
+        do {
+            __asm__ volatile ("mftbu %0" : "=r"(hi));
+            __asm__ volatile ("mftb  %0" : "=r"(lo));
+            __asm__ volatile ("mftbu %0" : "=r"(hi2));
+        } while (hi != hi2);
+    }
     return ((uint64)hi << 32) | (uint64)lo;
 }
 

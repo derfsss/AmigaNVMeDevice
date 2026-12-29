@@ -52,16 +52,23 @@ static ULONG nvme_reset_callback(struct ExceptionContext *ctx,
 
 /* Time base ticks per second (nvme_stats.h). */
 uint32 nvme_tb_hz = 0;
+/* 1: read the time base with mfspr 268/269, 0: with mftb (nvme_stats.h). */
+uint32 nvme_tb_spr = 0;
 
 static void read_timebase_speed(struct ExecIFace *IExec)
 {
     uint32 eclock = (*(struct ExecBase **)4)->ex_EClockFrequency;
     uint64 hz     = 0;
+    uint32 family = CPUFAMILY_UNKNOWN;
 
-    IExec->GetCPUInfoTags(GCIT_TimeBaseSpeed, &hz, TAG_DONE);
+    /* Which instruction reads the time base (nvme_stats.h).  Must be
+     * decided before the first nvme_read_tbr(). */
+    IExec->GetCPUInfoTags(GCIT_Family, &family, GCIT_TimeBaseSpeed, &hz, TAG_DONE);
+    nvme_tb_spr = (family == CPUFAMILY_4XX || family == CPUFAMILY_E500) ? 1 : 0;
     nvme_tb_hz = (hz >= 1000000u && hz <= 0xFFFFFFFFu) ? (uint32)hz : eclock;
-    DLOG(IExec, "[nvme.device:Init] time base %lu Hz (ex_EClockFrequency %lu)\n",
-         nvme_tb_hz, eclock);
+    DLOG(IExec, "[nvme.device:Init] time base %lu Hz (ex_EClockFrequency %lu), "
+         "CPU family %lu, read with %s\n",
+         nvme_tb_hz, eclock, family, nvme_tb_spr ? "mfspr 268/269" : "mftb");
 }
 
 static void release_pci(struct NVMeBase *devBase)
