@@ -313,8 +313,10 @@ Recent milestones:
   instruction the CPU family has: `mfspr 268/269` on the 4xx (Sam440,
   Sam460ex) and e500 (A1222) families, `mftb` on all others as before.
   Earlier versions used `mftb` everywhere, which the A1222's CPU does
-  not have.  Tested on QEMU (Sam460ex, Pegasos II); **not yet confirmed
-  on real hardware.**
+  not have (the driver has never been run on an A1222).  This fixes
+  no known fault on the Sam460ex: `mftb` worked on a real one with
+  1.72.  Tested on QEMU (Sam460ex, Pegasos II); **not yet confirmed on
+  real hardware.**
 - **1.73** — a real Sam460ex wrote wrong bytes with 1.71, only in
   transfers done directly from the caller's memory.  The driver now
   clears the processor cache for that memory itself, before a transfer
