@@ -19,7 +19,7 @@
 #else
 #define DEVVARIANT         ""
 #endif
-#define DEVVERSIONSTRING   "nvme.device 1.73 (28.12.2026)" DEVVARIANT
+#define DEVVERSIONSTRING   "nvme.device 1.73 (29.12.2026)" DEVVARIANT
 #define VERSION_LOG_STRING "1.73"
 
 #ifndef BUILD_DATE

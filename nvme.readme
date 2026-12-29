@@ -2,7 +2,7 @@ Short:        Native NVMe block device driver for AmigaOS 4.1 FE
 Author:       Richard Gibbs
 Uploader:     Richard Gibbs
 Type:         driver/hardware
-Version:      1.72
+Version:      1.73
 Architecture: ppc-amigaos
 
 
@@ -106,6 +106,12 @@ ARCHIVE CONTENTS
                          install.py (see below for usage).
   nvme.device.noautomount  Release build that does not hand its
                          units to mounter.library (see Installation)
+  nvme.device.bounce     Test build (v1.73): every transfer goes
+                         through the driver's own buffers, none
+                         directly to the caller's memory.  Slower.
+                         Only for comparing against nvme.device
+                         when written data is wrong; "Version"
+                         shows "bounce-only test build".
   nvme.device.debug      Debug build — identical behaviour, full
                          verbose serial-console trace.  Rename to
                          nvme.device to swap it in for debugging.
@@ -167,6 +173,20 @@ For QEMU Pegasos2 users: place nvme.device inside kickstart.zip's
 Kickstart/ drawer (rather than in DEVS: on the disk image), and
 add the diskboot.config entry to the same drawer.  See the project
 docs/nvme_boot_strategy.md for the full procedure.
+
+
+KNOWN PROBLEM ON THE SAM460EX
+=============================
+
+A tester with a real Sam460ex found wrong bytes on the disk after
+writes with v1.71, only in transfers that went directly from the
+caller's memory (medium-sized, page-aligned), never in those that
+went through the driver's own buffers.  v1.73 clears the processor
+cache for such memory itself and no longer leaves that to the
+operating system.  This has NOT yet been confirmed on a real
+Sam460ex.  Until it has, do not trust nvme.device with data you
+cannot lose on that machine.  nvme.device.bounce avoids the
+suspected path altogether.
 
 
 DEBUG VS RELEASE BUILDS

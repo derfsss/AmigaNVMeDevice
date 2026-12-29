@@ -1,5 +1,52 @@
 # nvme.device — Changelog
 
+## Session 19 — 2026-12-29 — v1.73
+
+### Wrong bytes on the direct-DMA path of a real Sam460ex
+
+A tester ran v1.72 on a real Sam460ex.  The DOS hang at mount with
+DiskCache is gone there (the 68k fixes of v1.72).  The write problem is
+narrowed down: with v1.71, written data had wrong bytes (424 across 17
+sectors in one run), only in transfers that used direct DMA from the
+caller's buffer; transfers through the bounce buffers were right.  v1.72
+was tested read-only, because its recovery could still give back the
+buffer of a command in flight without a confirmed DMA stop.
+
+**Hypothesis.**  The bounce buffers are flushed by us (`NVMe_DmaFlush`);
+the caller's buffer on the direct path was left to the one cache
+operation of `StartDMA` and the one of `EndDMA`.  On the non-coherent
+460EX, stale data cache lines would give exactly this picture.  Not
+proven: nothing here can reproduce it.
+
+**Changes**
+
+- *Direct-DMA buffers are flushed by the driver*: `nvme_cache_flush`
+  over the caller's buffer after `GetDMAList` (both directions), and
+  again before `EndDMA` of a read.
+- *`build/nvme.device.bounce`* (`NVME_ALL_BOUNCE`): `should_use_bounce`
+  always says yes and `max_transfer_bytes` is capped at
+  `NVME_BOUNCE_SIZE`.  A test variant for the comparison on the real
+  machine; the version string says "bounce-only test build".
+- *A controller that will not stop.*  `bus_master_off` reads the PCI
+  command register back; if the bus-master bit is still set,
+  `ctrl->dma_running` is set (cleared when `NVMe_StopDMA` reaches
+  RDY=0).  `rebuild_queues` then does not release a direct-DMA read in
+  flight: the unit task prints a line and parks until the next boot,
+  because the device might still write into the caller's memory.
+
+**Tested** on a QEMU Pegasos2 clone with two namespaces.  Debug build:
+`test_nvme` 25/0, `stress_nvme` 12/0, `regress_nvme` 30/0, `m68k_nvme`
+10/0, file copy DH0 to NV0 to RAM with identical MD5.  The release
+build and the bounce-only build as published (29 December), each as
+Kickstart module: `test_nvme` 25/0, `stress_nvme` 12/0, `m68k_nvme`
+10/0, a file copied NV0 to RAM to NV0 with identical MD5, no error
+counted.  `nvme_stats` shows direct transfers in the release build
+(80 on unit 0, 219 on unit 1) and none in the bounce-only build
+(direct=0; bounce=96 and 439).  QEMU models no
+caches and always clears bus mastering, so this shows no regression
+only; the flushes and the `dma_running` path are **untested** until the
+real machine reports.
+
 ## Session 18 — 2026-12-28 — v1.72
 
 ### A tester's report, 68k callers, SCSI transfers
