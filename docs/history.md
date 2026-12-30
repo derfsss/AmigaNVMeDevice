@@ -51,6 +51,12 @@ All error counters 0.  `regress_nvme` includes the timeout and recovery
 modes, so the time base counts at the reported rate with either form.
 The bounce-only and noautomount variants were built, not run.
 
+**As Kickstart module (2026-12-30, QEMU Sam460ex).**  The same binaries
+loaded from `Kickstart/` by a `MODULE` line, no copy in DEVS:.  Debug:
+the log has "CPU family 4, read with mfspr 268/269" and the mount
+Resident ran; 25/0, 12/0, 10/0, 30/0.  Release: 25/0, 12/0, 10/0.
+The Pegasos II was not run this way with 1.74.
+
 ## Session 19 — 2026-12-29 — v1.73
 
 ### Wrong bytes on the direct-DMA path of a real Sam460ex
